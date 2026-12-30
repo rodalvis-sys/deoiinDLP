@@ -220,6 +220,14 @@ progressbar progress {
 .history-row {
     border-bottom: 1px solid #2f273c;
 }
+.thumb {
+    background-color: #2a2336;
+    border: 1px solid #3d344a;
+    border-radius: 10px;
+}
+.thumb-icon {
+    color: #8f84a3;
+}
 list, listbox {
     background-color: transparent;
 }
@@ -325,6 +333,7 @@ struct PendingJob {
 
 struct JobUi {
     row: gtk::ListBoxRow,
+    thumb_box: gtk::Box,
     title_label: gtk::Label,
     status_label: gtk::Label,
     detail_label: gtk::Label,
@@ -341,6 +350,8 @@ struct AppState {
     pending: VecDeque<PendingJob>,
     jobs: HashMap<u64, JobUi>,
     cancelled: HashSet<u64>,
+    thumbs_pending: HashSet<i64>,
+    thumbs_failed: HashSet<i64>,
     history: History,
     settings: Settings,
     sender: Sender<Event>,
@@ -373,6 +384,15 @@ enum Event {
     Formats {
         url: String,
         result: Result<FormatReport, String>,
+    },
+    Thumbnail {
+        id: u64,
+        path: PathBuf,
+    },
+    HistoryThumbnail {
+        entry_id: i64,
+        job_id: Option<u64>,
+        ok: bool,
     },
 }
 
@@ -459,6 +479,133 @@ fn show_error(parent: &impl IsA<gtk::Window>, message: &str, detail: &str) {
         .buttons(["Aceptar"])
         .build();
     dialog.show(Some(parent));
+}
+
+const THUMB_W: i32 = 112;
+const THUMB_H: i32 = 63;
+
+fn thumbs_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("deoiindlp").join("thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn job_thumb_base(job_id: u64) -> PathBuf {
+    thumbs_cache_dir().join(format!("job-{job_id}"))
+}
+
+fn job_thumb_jpg(job_id: u64) -> PathBuf {
+    job_thumb_base(job_id).with_extension("jpg")
+}
+
+fn history_thumb_path(entry_id: i64) -> PathBuf {
+    thumbs_cache_dir().join(format!("hist-{entry_id}.jpg"))
+}
+
+fn clear_box(container: &gtk::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}
+
+fn fill_thumb_box(container: &gtk::Box, path: Option<&std::path::Path>, icon_name: &str) {
+    clear_box(container);
+    if let Some(path) = path {
+        if path.is_file() {
+            if let Ok(texture) = gtk::gdk::Texture::from_filename(path) {
+                let picture = gtk::Picture::new();
+                picture.set_paintable(Some(&texture));
+                picture.set_content_fit(gtk::ContentFit::Cover);
+                picture.set_can_shrink(true);
+                picture.set_size_request(THUMB_W, THUMB_H);
+                container.append(&picture);
+                return;
+            }
+        }
+    }
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(28);
+    icon.add_css_class("thumb-icon");
+    icon.set_halign(gtk::Align::Center);
+    icon.set_valign(gtk::Align::Center);
+    icon.set_hexpand(true);
+    icon.set_vexpand(true);
+    container.append(&icon);
+}
+
+fn make_thumb_box(path: Option<&std::path::Path>, icon_name: &str) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    container.add_css_class("thumb");
+    container.set_size_request(THUMB_W, THUMB_H);
+    container.set_valign(gtk::Align::Center);
+    container.set_overflow(gtk::Overflow::Hidden);
+    fill_thumb_box(&container, path, icon_name);
+    container
+}
+
+fn generate_thumbnail(input: &std::path::Path, output: &std::path::Path) -> bool {
+    if !input.is_file() {
+        return false;
+    }
+    if let Some(dir) = output.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let run = |seek: bool| -> bool {
+        let _ = std::fs::remove_file(output);
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        if seek {
+            cmd.args(["-ss", "1"]);
+        }
+        cmd.arg("-i").arg(input);
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=320:-2",
+            "-q:v",
+            "4",
+        ])
+        .arg(output);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        matches!(cmd.status(), Ok(status) if status.success())
+            && output.metadata().map(|m| m.len() > 0).unwrap_or(false)
+    };
+    if run(true) {
+        return true;
+    }
+    if run(false) {
+        return true;
+    }
+    let _ = std::fs::remove_file(output);
+    false
+}
+
+fn spawn_thumbnail_generation(
+    input: PathBuf,
+    output: PathBuf,
+    job_id: Option<u64>,
+    entry_id: i64,
+    sender: Sender<Event>,
+) {
+    std::thread::spawn(move || {
+        let ok = generate_thumbnail(&input, &output);
+        let _ = sender.send(Event::HistoryThumbnail {
+            entry_id,
+            job_id,
+            ok,
+        });
+    });
 }
 
 fn field_label(text: &str) -> gtk::Label {
@@ -698,10 +845,19 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         });
 
         let mut meta_sent = false;
+        let mut thumb_sent = false;
+        let thumb_path = job_thumb_jpg(job.id);
         if let Some(stdout) = child.stdout.take() {
             use std::io::BufRead;
             let reader = std::io::BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
+                if !thumb_sent && thumb_path.is_file() {
+                    thumb_sent = true;
+                    let _ = sender.send(Event::Thumbnail {
+                        id: job.id,
+                        path: thumb_path.clone(),
+                    });
+                }
                 if !meta_sent {
                     if let Some((title, channel)) = read_meta_file(&job.request.meta_file) {
                         meta_sent = true;
@@ -759,6 +915,15 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         let _ = std::fs::remove_file(&job.request.title_file);
         let _ = std::fs::remove_file(&job.request.path_file);
         let _ = std::fs::remove_file(&job.request.meta_file);
+        if !thumb_path.is_file() && !filepath.trim().is_empty() {
+            let _ = generate_thumbnail(std::path::Path::new(filepath.trim()), &thumb_path);
+        }
+        if thumb_path.is_file() && !thumb_sent {
+            let _ = sender.send(Event::Thumbnail {
+                id: job.id,
+                path: thumb_path.clone(),
+            });
+        }
 
         let error = if success {
             String::new()
@@ -797,6 +962,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
 
 struct DownloadRowWidgets {
     row: gtk::ListBoxRow,
+    thumb_box: gtk::Box,
     title_label: gtk::Label,
     status_label: gtk::Label,
     detail_label: gtk::Label,
@@ -817,6 +983,7 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
     outer.set_margin_end(18);
 
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let thumb_box = make_thumb_box(None, "video-x-generic-symbolic");
     let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     text_box.set_hexpand(true);
 
@@ -837,6 +1004,7 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
     cancel_btn.set_valign(gtk::Align::Center);
     style_secondary(&cancel_btn);
 
+    top.append(&thumb_box);
     top.append(&text_box);
     top.append(&cancel_btn);
 
@@ -856,6 +1024,7 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
 
     DownloadRowWidgets {
         row,
+        thumb_box,
         title_label,
         status_label,
         detail_label,
@@ -895,6 +1064,25 @@ fn refresh_history(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         return;
     }
     for entry in filtered {
+        let thumb_path = history_thumb_path(entry.id);
+        if !thumb_path.is_file() {
+            let filepath = entry.filepath.trim();
+            let source = if !filepath.is_empty() && std::path::Path::new(filepath).is_file() {
+                Some(PathBuf::from(filepath))
+            } else {
+                None
+            };
+            if let Some(source) = source {
+                let mut st = state.borrow_mut();
+                if !st.thumbs_pending.contains(&entry.id) && !st.thumbs_failed.contains(&entry.id)
+                {
+                    st.thumbs_pending.insert(entry.id);
+                    let sender = st.sender.clone();
+                    drop(st);
+                    spawn_thumbnail_generation(source, thumb_path, None, entry.id, sender);
+                }
+            }
+        }
         ui.hist_list.append(&build_history_row(ui, state, &entry));
     }
 }
@@ -943,8 +1131,8 @@ fn open_path_in_file_manager(window: &gtk::ApplicationWindow, filepath: &str, de
     }
 }
 
-fn spawn_xdg_open(window: &gtk::ApplicationWindow, folder: &std::path::Path) {
-    match Command::new("xdg-open").arg(folder).spawn() {
+fn spawn_xdg_open(window: &gtk::ApplicationWindow, target: &std::path::Path) {
+    match Command::new("xdg-open").arg(target).spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -952,10 +1140,31 @@ fn spawn_xdg_open(window: &gtk::ApplicationWindow, folder: &std::path::Path) {
         }
         Err(err) => show_error(
             window,
-            "No se pudo abrir la carpeta",
-            &format!("{}: {err}", folder.display()),
+            "No se pudo abrir",
+            &format!("{}: {err}", target.display()),
         ),
     }
+}
+
+fn play_file(window: &gtk::ApplicationWindow, filepath: &str) {
+    let path = PathBuf::from(filepath.trim());
+    if !path.is_file() {
+        return;
+    }
+    let file = gtk::gio::File::for_path(&path);
+    let launcher = gtk::FileLauncher::new(Some(&file));
+    let window_c = window.clone();
+    let path_c = path.clone();
+    launcher.launch(
+        Some(window),
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            if let Err(err) = result {
+                eprintln!("No se pudo reproducir con el lanzador: {err}");
+                spawn_xdg_open(&window_c, &path_c);
+            }
+        },
+    );
 }
 
 fn build_history_row(
@@ -972,6 +1181,15 @@ fn build_history_row(
     outer.set_margin_bottom(12);
     outer.set_margin_start(4);
     outer.set_margin_end(4);
+
+    let lower_mode = entry.mode.to_lowercase();
+    let thumb_icon = if lower_mode.contains("audio") || lower_mode.contains("mp3") {
+        "audio-x-generic-symbolic"
+    } else {
+        "video-x-generic-symbolic"
+    };
+    let thumb = make_thumb_box(Some(&history_thumb_path(entry.id)), thumb_icon);
+    outer.append(&thumb);
 
     let left = gtk::Box::new(gtk::Orientation::Vertical, 2);
     left.set_hexpand(true);
@@ -1033,7 +1251,23 @@ fn build_history_row(
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_valign(gtk::Align::Center);
 
-    let open_btn = gtk::Button::with_label("Abrir");
+    let play_btn = if !entry.filepath.trim().is_empty()
+        && std::path::Path::new(entry.filepath.trim()).is_file()
+    {
+        let btn = gtk::Button::with_label("Reproducir");
+        btn.set_tooltip_text(Some("Reproducir el archivo con la aplicación predeterminada"));
+        style_secondary(&btn);
+        let window = ui.window.clone();
+        let filepath = entry.filepath.clone();
+        btn.connect_clicked(move |_| {
+            play_file(&window, &filepath);
+        });
+        Some(btn)
+    } else {
+        None
+    };
+
+    let open_btn = gtk::Button::with_label("Abrir carpeta");
     open_btn.set_tooltip_text(Some("Abrir la carpeta donde se guardó"));
     style_secondary(&open_btn);
     {
@@ -1071,10 +1305,14 @@ fn build_history_row(
                 let st = state_c.borrow();
                 let _ = st.history.delete(id);
             }
+            let _ = std::fs::remove_file(history_thumb_path(id));
             refresh_history(&ui_c, &state_c);
         });
     }
 
+    if let Some(play_btn) = &play_btn {
+        buttons.append(play_btn);
+    }
     buttons.append(&open_btn);
     if let Some(retry_btn) = &retry_btn {
         buttons.append(retry_btn);
@@ -1258,6 +1496,43 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 job.status_label.set_text(&compose_status(job));
             }
         }
+        Event::Thumbnail { id, path } => {
+            let st = state.borrow();
+            if let Some(job) = st.jobs.get(&id) {
+                fill_thumb_box(
+                    &job.thumb_box,
+                    Some(&path),
+                    "video-x-generic-symbolic",
+                );
+            }
+        }
+        Event::HistoryThumbnail {
+            entry_id,
+            job_id,
+            ok,
+        } => {
+            let mut st = state.borrow_mut();
+            st.thumbs_pending.remove(&entry_id);
+            if !ok {
+                st.thumbs_failed.insert(entry_id);
+            }
+            if ok {
+                if let Some(job_id) = job_id {
+                    if let Some(job) = st.jobs.get(&job_id) {
+                        let icon_name = "video-x-generic-symbolic";
+                        fill_thumb_box(
+                            &job.thumb_box,
+                            Some(&history_thumb_path(entry_id)),
+                            icon_name,
+                        );
+                    }
+                }
+            }
+            drop(st);
+            if ok && ui.stack.visible_child_name().as_deref() == Some("history") {
+                refresh_history(ui, state);
+            }
+        }
         Event::Progress { id, update } => {
             let mut st = state.borrow_mut();
             if let Some(job) = st.jobs.get_mut(&id) {
@@ -1338,7 +1613,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
             } else {
                 error.clone()
             };
-            if let Err(err) = st.history.add(
+            match st.history.add(
                 &url,
                 &title,
                 &filepath,
@@ -1347,7 +1622,14 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 final_status,
                 &history_error,
             ) {
-                eprintln!("No se pudo guardar en el historial: {err}");
+                Ok(entry_id) => {
+                    let job_thumb = job_thumb_jpg(id);
+                    if success && job_thumb.is_file() {
+                        let target = history_thumb_path(entry_id);
+                        let _ = std::fs::copy(&job_thumb, &target);
+                    }
+                }
+                Err(err) => eprintln!("No se pudo guardar en el historial: {err}"),
             }
             st.running = st.running.saturating_sub(1);
             drop(st);
@@ -1987,6 +2269,8 @@ fn build_ui(app: &gtk::Application) {
         pending: VecDeque::new(),
         jobs: HashMap::new(),
         cancelled: HashSet::new(),
+        thumbs_pending: HashSet::new(),
+        thumbs_failed: HashSet::new(),
         history,
         settings,
         sender,
@@ -1999,7 +2283,9 @@ fn build_ui(app: &gtk::Application) {
             ui_c.show_page("download");
         });
         let ui_c = ui.clone();
+        let state_c = state.clone();
         ui.nav_history.connect_clicked(move |_| {
+            refresh_history(&ui_c, &state_c);
             ui_c.show_page("history");
         });
         let ui_c = ui.clone();
@@ -2136,6 +2422,14 @@ fn build_ui(app: &gtk::Application) {
                                     let st = state_d.borrow();
                                     let _ = st.history.clear();
                                 }
+                                if let Ok(entries) = std::fs::read_dir(thumbs_cache_dir()) {
+                                    for entry in entries.flatten() {
+                                        let name = entry.file_name();
+                                        if name.to_string_lossy().starts_with("hist-") {
+                                            let _ = std::fs::remove_file(entry.path());
+                                        }
+                                    }
+                                }
                                 refresh_history(&ui_d, &state_d);
                             }
                         }
@@ -2231,9 +2525,11 @@ fn build_ui(app: &gtk::Application) {
                 let title_file = tmp.join(format!("deoiindlp-{id}-title.txt"));
                 let path_file = tmp.join(format!("deoiindlp-{id}-path.txt"));
                 let meta_file = tmp.join(format!("deoiindlp-{id}-meta.txt"));
+                let thumb_file = job_thumb_base(id);
                 let _ = std::fs::remove_file(&title_file);
                 let _ = std::fs::remove_file(&path_file);
                 let _ = std::fs::remove_file(&meta_file);
+                let _ = std::fs::remove_file(job_thumb_jpg(id));
 
                 let request = DownloadRequest {
                     urls: vec![url.clone()],
@@ -2258,6 +2554,7 @@ fn build_ui(app: &gtk::Application) {
                     title_file,
                     path_file,
                     meta_file,
+                    thumb_file,
                     has_node,
                 };
                 let pgid = Arc::new(Mutex::new(None));
@@ -2267,6 +2564,7 @@ fn build_ui(app: &gtk::Application) {
                     id,
                     JobUi {
                         row: widgets.row,
+                        thumb_box: widgets.thumb_box,
                         title_label: widgets.title_label,
                         status_label: widgets.status_label,
                         detail_label: widgets.detail_label,

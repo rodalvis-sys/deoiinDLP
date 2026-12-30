@@ -432,6 +432,7 @@ pub struct DownloadRequest {
     pub title_file: PathBuf,
     pub path_file: PathBuf,
     pub meta_file: PathBuf,
+    pub thumb_file: PathBuf,
     pub has_node: bool,
 }
 
@@ -459,6 +460,14 @@ impl DownloadRequest {
             "--print-to-file".to_string(),
             "before_dl:DEOIINMETA|||%(title)s|||%(channel)s|||%(uploader)s".to_string(),
             self.meta_file.to_string_lossy().to_string(),
+            "-o".to_string(),
+            format!(
+                "thumbnail:{}.%(ext)s",
+                self.thumb_file.to_string_lossy()
+            ),
+            "--write-thumbnail".to_string(),
+            "--convert-thumbnails".to_string(),
+            "jpg".to_string(),
         ]);
 
         if !self.playlist {
@@ -533,11 +542,7 @@ impl DownloadRequest {
         }
 
         if self.thumbnail {
-            args.extend([
-                "--embed-thumbnail".to_string(),
-                "--convert-thumbnails".to_string(),
-                "jpg".to_string(),
-            ]);
+            args.push("--embed-thumbnail".to_string());
         }
 
         if self.embed_metadata {
@@ -780,6 +785,7 @@ mod tests {
             title_file: PathBuf::from("/tmp/t"),
             path_file: PathBuf::from("/tmp/p"),
             meta_file: PathBuf::from("/tmp/m"),
+            thumb_file: PathBuf::from("/tmp/th"),
             has_node: true,
         };
         let args = req.build_args();
@@ -790,6 +796,10 @@ mod tests {
         assert!(args.contains(&"--sponsorblock-remove".to_string()));
         assert!(args.contains(&"--embed-metadata".to_string()));
         assert!(args.contains(&"137+140".to_string()));
+        assert!(args.contains(&"--write-thumbnail".to_string()));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "thumbnail:/tmp/th.%(ext)s"));
         assert_eq!(args.last(), Some(&"https://youtu.be/test".to_string()));
     }
 
@@ -814,6 +824,7 @@ mod tests {
             title_file: PathBuf::from("/tmp/t"),
             path_file: PathBuf::from("/tmp/p"),
             meta_file: PathBuf::from("/tmp/m"),
+            thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
         };
         let args = req.build_args();
@@ -845,6 +856,7 @@ mod tests {
             title_file: PathBuf::from("/tmp/t"),
             path_file: PathBuf::from("/tmp/p"),
             meta_file: PathBuf::from("/tmp/m"),
+            thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
         };
         let args = req.build_args();

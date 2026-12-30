@@ -26,14 +26,14 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 - **Ver formatos disponibles**: analiza el enlace y muestra una tabla con IDs, resolución, códecs y tamaños.
 - **Metadatos y subtítulos por defecto**:
   - Incrusta título, autor, descripción y fecha en el archivo.
-  - Incrusta la miniatura del video.
+  - Descarga la miniatura para mostrarla en las descargas y el historial, y la incrusta en el archivo.
   - Descarga e incrusta subtítulos en español e inglés (manuales y automáticos) si existen. Los idiomas se pueden cambiar.
 - **Galletas (cookies)**:
   - Desde un archivo `cookies.txt` en formato Netscape.
   - Extraídas directamente desde Firefox, Brave, Chrome, Chromium, Edge, Opera, Vivaldi o Whale, con perfil opcional.
 - **aria2c incluido**: descarga segmentada con conexiones configurables.
 - **Progreso en tiempo real**: porcentaje, tamaño descargado, velocidad, tiempo restante, estado de posprocesado y cancelación.
-- **Historial en SQLite**: estado, formato, fecha y ruta de cada descarga; permite abrir la carpeta, reintentar, borrar entradas o limpiar todo.
+- **Historial en SQLite**: estado, formato, fecha, ruta y miniatura de cada descarga; permite reproducir el archivo, abrir la carpeta, reintentar (solo si falló o se canceló), borrar entradas o limpiar todo. Los archivos que ya no existen aparecen tachados.
 - **Opciones de `yt-dlp`**: SponsorBlock, listas de reproducción y un campo de argumentos adicionales para cualquier opción no expuesta en la interfaz.
 - **Configuración persistente** en `~/.config/deoiindlp/settings.json`.
 
