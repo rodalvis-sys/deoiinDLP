@@ -78,14 +78,33 @@ cargo build --release
 ./target/release/deoiindlp
 ```
 
+## Verificar las descargas
+
+Los archivos de la release están firmados con GPG. La clave pública está en [docs/deoiinDLP-release-key.asc](docs/deoiinDLP-release-key.asc), con huella:
+
+```text
+872D B0E6 6F79 E46C E402  B591 1C8E 022C BBD2 AF93
+```
+
+Descarga los archivos de la release (incluidos `SHA256SUMS`, `SHA256SUMS.asc` y los `.asc` de cada paquete) y comprueba las firmas:
+
+```bash
+gpg --import deoiinDLP-release-key.asc
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum -c SHA256SUMS
+gpg --verify deoiindlp_0.1.0_amd64.deb.asc deoiindlp_0.1.0_amd64.deb
+gpg --verify deoiinDLP-0.1.0-x86_64.AppImage.asc deoiinDLP-0.1.0-x86_64.AppImage
+```
+
 ## Compilar los paquetes
 
 ```bash
 ./packaging/build-deb.sh
 ./packaging/build-appimage.sh
+./packaging/sign-release.sh
 ```
 
-Los artefactos se guardan en `dist/`. El script de la AppImage descarga `appimagetool` automáticamente si no lo encuentra.
+Los artefactos y las firmas se guardan en `dist/`. El script de la AppImage descarga `appimagetool` automáticamente si no lo encuentra.
 
 ## Uso
 
