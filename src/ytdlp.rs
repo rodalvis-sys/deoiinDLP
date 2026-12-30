@@ -353,6 +353,7 @@ pub struct DownloadRequest {
     pub extra_args: Vec<String>,
     pub title_file: PathBuf,
     pub path_file: PathBuf,
+    pub meta_file: PathBuf,
     pub has_node: bool,
 }
 
@@ -377,6 +378,9 @@ impl DownloadRequest {
             "--print-to-file".to_string(),
             "after_move:%(filepath)s".to_string(),
             self.path_file.to_string_lossy().to_string(),
+            "--print-to-file".to_string(),
+            "before_dl:DEOIINMETA|||%(title)s|||%(channel)s|||%(uploader)s".to_string(),
+            self.meta_file.to_string_lossy().to_string(),
         ]);
 
         if !self.playlist {
@@ -670,6 +674,7 @@ mod tests {
             extra_args: vec!["--sleep-interval".to_string(), "1".to_string()],
             title_file: PathBuf::from("/tmp/t"),
             path_file: PathBuf::from("/tmp/p"),
+            meta_file: PathBuf::from("/tmp/m"),
             has_node: true,
         };
         let args = req.build_args();
@@ -703,6 +708,7 @@ mod tests {
             extra_args: vec![],
             title_file: PathBuf::from("/tmp/t"),
             path_file: PathBuf::from("/tmp/p"),
+            meta_file: PathBuf::from("/tmp/m"),
             has_node: false,
         };
         let args = req.build_args();
@@ -733,6 +739,7 @@ mod tests {
             extra_args: vec![],
             title_file: PathBuf::from("/tmp/t"),
             path_file: PathBuf::from("/tmp/p"),
+            meta_file: PathBuf::from("/tmp/m"),
             has_node: false,
         };
         let args = req.build_args();

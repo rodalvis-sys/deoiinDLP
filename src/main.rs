@@ -1,8 +1,8 @@
 mod history;
 mod ytdlp;
 
-use gtk4 as gtk;
 use gtk::prelude::*;
+use gtk4 as gtk;
 use history::{History, HistoryEntry};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -20,6 +20,220 @@ use ytdlp::{
 };
 
 const APP_TITLE: &str = "deoiinDLP";
+
+const APP_CSS: &str = r#"
+window, .app-root {
+    background-color: #17131f;
+    color: #f4effa;
+}
+headerbar {
+    background-color: #120f19;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    min-height: 34px;
+}
+label {
+    color: #f4effa;
+}
+.sidebar {
+    background-color: #120f19;
+    border-right: 1px solid #241d31;
+}
+.sidebar-title {
+    font-size: 24px;
+    font-weight: bold;
+    color: #f7f3fb;
+}
+.nav-button {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    outline: none;
+    color: #c7bfd4;
+    padding: 11px 16px;
+    border-radius: 12px;
+    font-size: 16px;
+    font-weight: 500;
+    min-height: 24px;
+    text-shadow: none;
+}
+.nav-button:hover {
+    background-color: #241d31;
+    color: #f4effa;
+}
+.nav-button.selected {
+    background-color: #3b2c50;
+    color: #ffffff;
+}
+.footer-label {
+    color: #a99fba;
+    font-size: 13px;
+}
+.page-title {
+    font-size: 30px;
+    font-weight: bold;
+    color: #f7f3fb;
+}
+.section-title {
+    font-size: 18px;
+    font-weight: bold;
+    color: #f7f3fb;
+}
+.field-label {
+    color: #b7aec6;
+    font-size: 14px;
+}
+.muted {
+    color: #a99fba;
+    font-size: 14px;
+}
+.detail-label {
+    color: #a99fba;
+    font-size: 13px;
+}
+.card {
+    background-color: #201a2a;
+    border-radius: 18px;
+    padding: 20px;
+}
+.history-card {
+    background-color: #201a2a;
+    border-radius: 18px;
+    padding: 8px 16px;
+}
+.entry-field {
+    background-color: #15111d;
+    border: 1px solid #3d344a;
+    border-radius: 10px;
+    color: #f4effa;
+    box-shadow: none;
+    outline: none;
+}
+entry.entry-field {
+    padding: 8px 12px;
+    min-height: 28px;
+}
+scrolledwindow.entry-field {
+    padding: 0;
+}
+scrolledwindow.entry-field:focus-within,
+entry.entry-field:focus {
+    border-color: #ff6f7d;
+}
+scrolledwindow.entry-field textview,
+scrolledwindow.entry-field textview text {
+    background-color: transparent;
+    color: #f4effa;
+}
+button.secondary {
+    background-color: #2a2336;
+    background-image: none;
+    color: #f4effa;
+    border: 1px solid #423852;
+    border-radius: 10px;
+    padding: 8px 18px;
+    font-weight: 500;
+    box-shadow: none;
+    text-shadow: none;
+    min-height: 26px;
+}
+button.secondary:hover {
+    background-color: #342b43;
+}
+button.primary {
+    background-color: #ff6f7d;
+    background-image: none;
+    color: #2a1520;
+    border: none;
+    border-radius: 12px;
+    padding: 10px 24px;
+    font-weight: bold;
+    box-shadow: none;
+    text-shadow: none;
+    min-height: 26px;
+}
+button.primary:hover {
+    background-color: #ff8792;
+}
+dropdown > button {
+    background-color: #2a2336;
+    background-image: none;
+    color: #f4effa;
+    border: 1px solid #423852;
+    border-radius: 10px;
+    padding: 8px 14px;
+    box-shadow: none;
+    text-shadow: none;
+    min-height: 26px;
+}
+dropdown.accent > button {
+    border: 1px solid #ff6f7d;
+}
+popover > contents {
+    background-color: #241d31;
+    color: #f4effa;
+}
+checkbutton {
+    color: #e7e0ef;
+}
+expander {
+    color: #f4effa;
+}
+.expander-card {
+    background-color: #261f32;
+    border: 1px solid #3d344a;
+    border-radius: 12px;
+    padding: 4px 10px;
+}
+.expander-title {
+    font-size: 15px;
+    font-weight: 500;
+    color: #f0eaf7;
+}
+progressbar trough {
+    background-color: #3a304b;
+    border-radius: 6px;
+    min-height: 8px;
+    border: none;
+}
+progressbar progress {
+    background-color: #ff6f7d;
+    border-radius: 6px;
+    min-height: 8px;
+    border: none;
+}
+.download-card {
+    background-color: #201a2a;
+    border-radius: 16px;
+}
+.download-title {
+    font-size: 15px;
+    font-weight: bold;
+    color: #f7f3fb;
+}
+.download-subtitle {
+    font-size: 13px;
+    color: #a99fba;
+}
+.history-row {
+    border-bottom: 1px solid #2f273c;
+}
+list, listbox {
+    background-color: transparent;
+}
+scrollbar slider {
+    background-color: #3d344a;
+    border-radius: 4px;
+    min-width: 6px;
+    min-height: 6px;
+}
+tooltip {
+    background-color: #2a2336;
+    color: #f4effa;
+}
+"#;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,11 +325,14 @@ struct PendingJob {
 
 struct JobUi {
     row: gtk::ListBoxRow,
+    title_label: gtk::Label,
     status_label: gtk::Label,
     detail_label: gtk::Label,
     progress: gtk::ProgressBar,
     cancel_btn: gtk::Button,
     pgid: Arc<Mutex<Option<i32>>>,
+    channel: String,
+    status_text: String,
 }
 
 struct AppState {
@@ -130,6 +347,11 @@ struct AppState {
 }
 
 enum Event {
+    Meta {
+        id: u64,
+        title: String,
+        channel: String,
+    },
     Progress {
         id: u64,
         update: ProgressUpdate,
@@ -157,6 +379,9 @@ enum Event {
 struct Ui {
     window: gtk::ApplicationWindow,
     stack: gtk::Stack,
+    nav_download: gtk::Button,
+    nav_history: gtk::Button,
+    nav_cookies: gtk::Button,
     url_view: gtk::TextView,
     dest_entry: gtk::Entry,
     preset_dd: gtk::DropDown,
@@ -175,9 +400,11 @@ struct Ui {
     browser_dd: gtk::DropDown,
     profile_entry: gtk::Entry,
     dl_list: gtk::ListBox,
+    dl_empty: gtk::Label,
     hist_list: gtk::ListBox,
+    hist_stack: gtk::Stack,
+    hist_search: gtk::Entry,
     format_btn: gtk::Button,
-    info_label: gtk::Label,
 }
 
 impl Ui {
@@ -195,6 +422,27 @@ impl Ui {
     fn set_url(&self, url: &str) {
         self.url_view.buffer().set_text(url);
     }
+
+    fn show_page(&self, name: &str) {
+        self.stack.set_visible_child_name(name);
+        let entries = [
+            (&self.nav_download, "download"),
+            (&self.nav_history, "history"),
+            (&self.nav_cookies, "cookies"),
+        ];
+        for (button, key) in entries {
+            if key == name {
+                button.add_css_class("selected");
+            } else {
+                button.remove_css_class("selected");
+            }
+        }
+    }
+
+    fn update_downloads_placeholder(&self, state: &Rc<RefCell<AppState>>) {
+        let empty = state.borrow().jobs.is_empty();
+        self.dl_empty.set_visible(empty);
+    }
 }
 
 fn escape_markup(text: &str) -> String {
@@ -211,6 +459,39 @@ fn show_error(parent: &impl IsA<gtk::Window>, message: &str, detail: &str) {
         .buttons(["Aceptar"])
         .build();
     dialog.show(Some(parent));
+}
+
+fn field_label(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.add_css_class("field-label");
+    label
+}
+
+fn page_title(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.add_css_class("page-title");
+    label
+}
+
+fn section_title(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.add_css_class("section-title");
+    label
+}
+
+fn muted_label(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.add_css_class("muted");
+    label
+}
+
+fn style_secondary(button: &gtk::Button) {
+    button.add_css_class("secondary");
 }
 
 fn cookies_browser_value(settings: &Settings) -> Option<String> {
@@ -254,12 +535,37 @@ fn collect_settings(ui: &Ui) -> Settings {
     }
 }
 
+fn compose_status(job: &JobUi) -> String {
+    if job.channel.trim().is_empty() {
+        job.status_text.clone()
+    } else {
+        format!("{} · {}", job.channel.trim(), job.status_text)
+    }
+}
+
+fn set_job_status(job: &mut JobUi, status: &str) {
+    job.status_text = status.to_string();
+    job.status_label.set_text(&compose_status(job));
+}
+
 fn friendly_status(line: &str) -> String {
     let trimmed = line.trim();
     if trimmed.contains("Destination:") {
         let rest = trimmed.split("Destination:").nth(1).unwrap_or("").trim();
         let name = rest.rsplit('/').next().unwrap_or(rest);
-        return format!("Descargando {name}");
+        if let Some(idx) = name.rfind(".f") {
+            let after = &name[idx + 2..];
+            let code = after.split('.').next().unwrap_or("");
+            let ext = name.rsplit('.').next().unwrap_or("");
+            if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) && !ext.is_empty() {
+                let kind = match ext.to_lowercase().as_str() {
+                    "m4a" | "mp3" | "opus" | "flac" | "ogg" => "audio",
+                    _ => "video",
+                };
+                return format!("Descargando {} (f{}, {})", kind, code, ext.to_uppercase());
+            }
+        }
+        return "Descargando video...".to_string();
     }
     if trimmed.starts_with("[Merger]") {
         return "Uniendo video y audio...".to_string();
@@ -297,6 +603,31 @@ fn read_last_line(path: &std::path::Path) -> Option<String> {
         .map(|line| line.trim())
         .find(|line| !line.is_empty())
         .map(|line| line.to_string())
+}
+
+fn read_meta_file(path: &std::path::Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("DEOIINMETA|||"))?;
+    let rest = line.strip_prefix("DEOIINMETA|||")?;
+    let mut parts = rest.splitn(3, "|||");
+    let title = parts.next().unwrap_or("").trim().to_string();
+    let channel = parts.next().unwrap_or("").trim().to_string();
+    let uploader = parts.next().unwrap_or("").trim().to_string();
+    let real_channel = if !channel.is_empty() && channel != "NA" {
+        channel
+    } else if !uploader.is_empty() && uploader != "NA" {
+        uploader
+    } else {
+        String::new()
+    };
+    if title.is_empty() || title == "NA" {
+        None
+    } else {
+        Some((title, real_channel))
+    }
 }
 
 fn spawn_download(job: PendingJob, sender: Sender<Event>) {
@@ -355,10 +686,21 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
             })
         });
 
+        let mut meta_sent = false;
         if let Some(stdout) = child.stdout.take() {
             use std::io::BufRead;
             let reader = std::io::BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
+                if !meta_sent {
+                    if let Some((title, channel)) = read_meta_file(&job.request.meta_file) {
+                        meta_sent = true;
+                        let _ = sender.send(Event::Meta {
+                            id: job.id,
+                            title,
+                            channel,
+                        });
+                    }
+                }
                 if let Some(update) = parse_progress(&line) {
                     let _ = sender.send(Event::Progress {
                         id: job.id,
@@ -401,6 +743,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         let filepath = read_last_line(&job.request.path_file).unwrap_or_default();
         let _ = std::fs::remove_file(&job.request.title_file);
         let _ = std::fs::remove_file(&job.request.path_file);
+        let _ = std::fs::remove_file(&job.request.meta_file);
 
         let error = if success {
             String::new()
@@ -437,49 +780,73 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
     });
 }
 
-fn build_download_row(
-    url: &str,
-) -> (
-    gtk::ListBoxRow,
-    gtk::Label,
-    gtk::Label,
-    gtk::ProgressBar,
-    gtk::Button,
-) {
+struct DownloadRowWidgets {
+    row: gtk::ListBoxRow,
+    title_label: gtk::Label,
+    status_label: gtk::Label,
+    detail_label: gtk::Label,
+    progress: gtk::ProgressBar,
+    cancel_btn: gtk::Button,
+}
+
+fn build_download_row(url: &str) -> DownloadRowWidgets {
     let row = gtk::ListBoxRow::new();
     row.set_activatable(false);
+    row.add_css_class("download-card");
+    row.set_margin_bottom(12);
 
-    let outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    outer.set_margin_top(8);
-    outer.set_margin_bottom(8);
-    outer.set_margin_start(12);
-    outer.set_margin_end(12);
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    outer.set_margin_top(16);
+    outer.set_margin_bottom(16);
+    outer.set_margin_start(18);
+    outer.set_margin_end(18);
 
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let title = gtk::Label::new(Some(url));
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text_box.set_hexpand(true);
+
+    let title_label = gtk::Label::new(Some(url));
+    title_label.set_xalign(0.0);
+    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_label.add_css_class("download-title");
+
     let status_label = gtk::Label::new(Some("En cola"));
-    status_label.set_opacity(0.8);
+    status_label.set_xalign(0.0);
+    status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status_label.add_css_class("download-subtitle");
+
+    text_box.append(&title_label);
+    text_box.append(&status_label);
+
     let cancel_btn = gtk::Button::with_label("Cancelar");
     cancel_btn.set_valign(gtk::Align::Center);
-    top.append(&title);
-    top.append(&status_label);
+    style_secondary(&cancel_btn);
+
+    top.append(&text_box);
     top.append(&cancel_btn);
 
     let progress = gtk::ProgressBar::new();
+    progress.set_show_text(false);
+    progress.set_margin_top(10);
+
     let detail_label = gtk::Label::new(Some("Esperando turno…"));
     detail_label.set_xalign(0.0);
     detail_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    detail_label.set_opacity(0.75);
+    detail_label.add_css_class("detail-label");
 
     outer.append(&top);
     outer.append(&progress);
     outer.append(&detail_label);
     row.set_child(Some(&outer));
 
-    (row, status_label, detail_label, progress, cancel_btn)
+    DownloadRowWidgets {
+        row,
+        title_label,
+        status_label,
+        detail_label,
+        progress,
+        cancel_btn,
+    }
 }
 
 fn refresh_history(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -491,13 +858,28 @@ fn refresh_history(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         st.history.list().unwrap_or_default()
     };
     if entries.is_empty() {
-        let label = gtk::Label::new(Some("Todavía no hay descargas registradas."));
+        ui.hist_stack.set_visible_child_name("empty");
+        return;
+    }
+    ui.hist_stack.set_visible_child_name("list");
+    let query = ui.hist_search.text().trim().to_lowercase();
+    let filtered: Vec<HistoryEntry> = entries
+        .into_iter()
+        .filter(|entry| {
+            query.is_empty()
+                || entry.title.to_lowercase().contains(&query)
+                || entry.url.to_lowercase().contains(&query)
+        })
+        .collect();
+    if filtered.is_empty() {
+        let label = gtk::Label::new(Some("No hay descargas que coincidan con la búsqueda."));
         label.set_margin_top(32);
-        label.set_opacity(0.7);
+        label.set_margin_bottom(32);
+        label.add_css_class("muted");
         ui.hist_list.append(&label);
         return;
     }
-    for entry in entries {
+    for entry in filtered {
         ui.hist_list.append(&build_history_row(ui, state, &entry));
     }
 }
@@ -509,12 +891,13 @@ fn build_history_row(
 ) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_activatable(false);
+    row.add_css_class("history-row");
 
-    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    outer.set_margin_top(8);
-    outer.set_margin_bottom(8);
-    outer.set_margin_start(12);
-    outer.set_margin_end(12);
+    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    outer.set_margin_top(12);
+    outer.set_margin_bottom(12);
+    outer.set_margin_start(4);
+    outer.set_margin_end(4);
 
     let left = gtk::Box::new(gtk::Orientation::Vertical, 2);
     left.set_hexpand(true);
@@ -533,7 +916,7 @@ fn build_history_row(
     let url_label = gtk::Label::new(Some(&entry.url));
     url_label.set_xalign(0.0);
     url_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    url_label.set_opacity(0.7);
+    url_label.add_css_class("muted");
     left.append(&url_label);
 
     let location = if entry.filepath.trim().is_empty() {
@@ -552,22 +935,23 @@ fn build_history_row(
     let meta_label = gtk::Label::new(Some(&meta));
     meta_label.set_xalign(0.0);
     meta_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    meta_label.set_opacity(0.7);
+    meta_label.add_css_class("detail-label");
     left.append(&meta_label);
 
     if !entry.error.trim().is_empty() {
         let error_label = gtk::Label::new(Some(&entry.error));
         error_label.set_xalign(0.0);
         error_label.set_wrap(true);
-        error_label.set_opacity(0.8);
+        error_label.add_css_class("detail-label");
         left.append(&error_label);
     }
 
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_valign(gtk::Align::Center);
 
     let open_btn = gtk::Button::with_label("Abrir");
     open_btn.set_tooltip_text(Some("Abrir la carpeta donde se guardó"));
+    style_secondary(&open_btn);
     {
         let dir = if !entry.filepath.trim().is_empty() {
             PathBuf::from(&entry.filepath)
@@ -585,16 +969,18 @@ fn build_history_row(
     }
 
     let retry_btn = gtk::Button::with_label("Reintentar");
+    style_secondary(&retry_btn);
     {
         let ui_c = ui.clone();
         let url = entry.url.clone();
         retry_btn.connect_clicked(move |_| {
             ui_c.set_url(&url);
-            ui_c.stack.set_visible_child_name("download");
+            ui_c.show_page("download");
         });
     }
 
     let delete_btn = gtk::Button::with_label("Borrar");
+    style_secondary(&delete_btn);
     {
         let ui_c = ui.clone();
         let state_c = state.clone();
@@ -626,10 +1012,11 @@ fn show_formats_window(ui: &Rc<Ui>, url: &str, report: &FormatReport) {
         .build();
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
+    root.add_css_class("app-root");
+    root.set_margin_top(16);
+    root.set_margin_bottom(16);
+    root.set_margin_start(16);
+    root.set_margin_end(16);
 
     let duration = report
         .duration
@@ -653,7 +1040,7 @@ fn show_formats_window(ui: &Rc<Ui>, url: &str, report: &FormatReport) {
     ));
     hint.set_xalign(0.0);
     hint.set_wrap(true);
-    hint.set_opacity(0.75);
+    hint.add_css_class("muted");
     root.append(&hint);
 
     let mut text = format!(
@@ -693,6 +1080,7 @@ fn show_formats_window(ui: &Rc<Ui>, url: &str, report: &FormatReport) {
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     let close_btn = gtk::Button::with_label("Cerrar");
+    style_secondary(&close_btn);
     {
         let win_c = win.clone();
         close_btn.connect_clicked(move |_| win_c.close());
@@ -707,23 +1095,20 @@ fn show_formats_window(ui: &Rc<Ui>, url: &str, report: &FormatReport) {
 
 fn update_progress(
     progress: &gtk::ProgressBar,
-    status_label: &gtk::Label,
     detail_label: &gtk::Label,
     update: &ProgressUpdate,
-) {
+) -> Option<&'static str> {
     if update.status == "finished" {
         progress.set_fraction(1.0);
-        status_label.set_text("Procesando...");
-        detail_label.set_text("Descarga del flujo completa; preparando el archivo final…");
-        return;
+        detail_label.set_text("Preparando el archivo final…");
+        return Some("Procesando...");
     }
-    status_label.set_text("Descargando");
     let mut parts: Vec<String> = Vec::new();
     let fraction = match (update.downloaded, update.total) {
         (Some(downloaded), Some(total)) if total > 0.0 => {
             let frac = (downloaded / total).clamp(0.0, 1.0);
+            parts.push(format!("{:.0} %", frac * 100.0));
             parts.push(format!("{} / {}", human_bytes(downloaded), human_bytes(total)));
-            parts.push(format!("{:.1} %", frac * 100.0));
             frac
         }
         (Some(downloaded), _) => {
@@ -740,6 +1125,7 @@ fn update_progress(
         parts.push(format!("ETA {}", format_eta(eta)));
     }
     detail_label.set_text(&parts.join(" · "));
+    Some("Descargando")
 }
 
 fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -763,9 +1149,9 @@ fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
         };
         let id = job.id;
         {
-            let st = state.borrow();
-            if let Some(job_ui) = st.jobs.get(&id) {
-                job_ui.status_label.set_text("Iniciando...");
+            let mut st = state.borrow_mut();
+            if let Some(job_ui) = st.jobs.get_mut(&id) {
+                set_job_status(job_ui, "Iniciando...");
                 job_ui.detail_label.set_text("Ejecutando yt-dlp…");
             }
         }
@@ -776,21 +1162,28 @@ fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
 
 fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
     match event {
+        Event::Meta { id, title, channel } => {
+            let mut st = state.borrow_mut();
+            if let Some(job) = st.jobs.get_mut(&id) {
+                job.title_label.set_text(&title);
+                job.channel = channel;
+                job.status_label.set_text(&compose_status(job));
+            }
+        }
         Event::Progress { id, update } => {
-            let st = state.borrow();
-            if let Some(job) = st.jobs.get(&id) {
-                update_progress(
-                    &job.progress,
-                    &job.status_label,
-                    &job.detail_label,
-                    &update,
-                );
+            let mut st = state.borrow_mut();
+            if let Some(job) = st.jobs.get_mut(&id) {
+                if let Some(status) =
+                    update_progress(&job.progress, &job.detail_label, &update)
+                {
+                    set_job_status(job, status);
+                }
             }
         }
         Event::Status { id, text } => {
-            let st = state.borrow();
-            if let Some(job) = st.jobs.get(&id) {
-                job.status_label.set_text(&text);
+            let mut st = state.borrow_mut();
+            if let Some(job) = st.jobs.get_mut(&id) {
+                set_job_status(job, &text);
                 job.detail_label.set_text(&text);
             }
         }
@@ -826,8 +1219,11 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 first.to_string()
             };
 
-            if let Some(job_ui) = st.jobs.get(&id) {
-                job_ui.status_label.set_text(final_status);
+            if let Some(job_ui) = st.jobs.get_mut(&id) {
+                if !title.trim().is_empty() {
+                    job_ui.title_label.set_text(&title);
+                }
+                set_job_status(job_ui, final_status);
                 job_ui.detail_label.set_text(&final_detail);
                 job_ui
                     .progress
@@ -877,117 +1273,281 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
     }
 }
 
+#[derive(Default)]
+struct UiBuilder {
+    nav_download: Option<gtk::Button>,
+    nav_history: Option<gtk::Button>,
+    nav_cookies: Option<gtk::Button>,
+    url_view: Option<gtk::TextView>,
+    dest_entry: Option<gtk::Entry>,
+    choose_dest_btn: Option<gtk::Button>,
+    preset_dd: Option<gtk::DropDown>,
+    format_entry: Option<gtk::Entry>,
+    subs_check: Option<gtk::CheckButton>,
+    thumb_check: Option<gtk::CheckButton>,
+    meta_check: Option<gtk::CheckButton>,
+    sponsor_check: Option<gtk::CheckButton>,
+    playlist_check: Option<gtk::CheckButton>,
+    sublangs_entry: Option<gtk::Entry>,
+    aria2_check: Option<gtk::CheckButton>,
+    conn_spin: Option<gtk::SpinButton>,
+    concurrent_spin: Option<gtk::SpinButton>,
+    extra_entry: Option<gtk::Entry>,
+    format_btn: Option<gtk::Button>,
+    download_btn: Option<gtk::Button>,
+    clear_btn: Option<gtk::Button>,
+    dl_list: Option<gtk::ListBox>,
+    dl_empty: Option<gtk::Label>,
+    hist_list: Option<gtk::ListBox>,
+    hist_stack: Option<gtk::Stack>,
+    hist_search: Option<gtk::Entry>,
+    hist_refresh_btn: Option<gtk::Button>,
+    hist_clear_btn: Option<gtk::Button>,
+    hist_empty_btn: Option<gtk::Button>,
+    cookies_entry: Option<gtk::Entry>,
+    cookie_choose_btn: Option<gtk::Button>,
+    cookie_clear_btn: Option<gtk::Button>,
+    browser_dd: Option<gtk::DropDown>,
+    profile_entry: Option<gtk::Entry>,
+}
+
+fn join_spanish(items: &[&str]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].to_string(),
+        _ => {
+            let (last, rest) = items.split_last().unwrap();
+            format!("{} y {}", rest.join(", "), last)
+        }
+    }
+}
+
+fn build_sidebar(ui_builder: &mut UiBuilder) -> gtk::Box {
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar.add_css_class("sidebar");
+    sidebar.set_size_request(250, -1);
+
+    let title = gtk::Label::new(Some(APP_TITLE));
+    title.set_xalign(0.0);
+    title.add_css_class("sidebar-title");
+    title.set_margin_top(24);
+    title.set_margin_bottom(18);
+    title.set_margin_start(24);
+    title.set_margin_end(16);
+    sidebar.append(&title);
+
+    let nav = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    nav.set_margin_start(14);
+    nav.set_margin_end(14);
+
+    let nav_download = gtk::Button::with_label("Descargar");
+    let nav_history = gtk::Button::with_label("Historial");
+    let nav_cookies = gtk::Button::with_label("Galletas");
+    for button in [&nav_download, &nav_history, &nav_cookies] {
+        button.set_halign(gtk::Align::Fill);
+        button.add_css_class("nav-button");
+        nav.append(button);
+    }
+    sidebar.append(&nav);
+
+    let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    sidebar.append(&spacer);
+
+    let footer = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    footer.set_margin_start(24);
+    footer.set_margin_end(16);
+    footer.set_margin_bottom(22);
+
+    let ytdlp_line = match yt_dlp_version() {
+        Some(version) => format!("yt-dlp {version}"),
+        None => "yt-dlp no encontrado".to_string(),
+    };
+    let tools = [
+        ("ffmpeg", command_exists("ffmpeg")),
+        ("node", command_exists("node")),
+        ("aria2c", resolve_aria2c().is_some()),
+    ];
+    let available: Vec<&str> = tools
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(name, _)| *name)
+        .collect();
+    let missing: Vec<&str> = tools
+        .iter()
+        .filter(|(_, ok)| !*ok)
+        .map(|(name, _)| *name)
+        .collect();
+    let tools_line = if available.is_empty() {
+        "ninguna herramienta disponible".to_string()
+    } else {
+        join_spanish(&available)
+    };
+    let state_line = if missing.is_empty() {
+        "disponibles".to_string()
+    } else {
+        format!("faltan: {}", missing.join(", "))
+    };
+
+    for line in [ytdlp_line, tools_line, state_line] {
+        let label = gtk::Label::new(Some(&line));
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.add_css_class("footer-label");
+        footer.append(&label);
+    }
+    sidebar.append(&footer);
+
+    ui_builder.nav_download = Some(nav_download);
+    ui_builder.nav_history = Some(nav_history);
+    ui_builder.nav_cookies = Some(nav_cookies);
+    sidebar
+}
+
 fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    page.set_margin_top(12);
-    page.set_margin_bottom(12);
-    page.set_margin_start(12);
-    page.set_margin_end(12);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.set_margin_top(28);
+    page.set_margin_bottom(28);
+    page.set_margin_start(28);
+    page.set_margin_end(28);
 
-    let url_title = gtk::Label::new(None);
-    url_title.set_markup("<b>Enlaces (uno por línea):</b>");
-    url_title.set_xalign(0.0);
-    page.append(&url_title);
+    let title = page_title("Descargar");
+    title.set_margin_bottom(14);
+    page.append(&title);
 
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("card");
+
+    card.append(&field_label("Enlaces (uno por línea)"));
+
+    let url_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let url_view = gtk::TextView::new();
     url_view.set_wrap_mode(gtk::WrapMode::WordChar);
     url_view.set_accepts_tab(false);
-    url_view.set_top_margin(6);
-    url_view.set_bottom_margin(6);
-    url_view.set_left_margin(6);
-    url_view.set_right_margin(6);
+    url_view.set_top_margin(9);
+    url_view.set_bottom_margin(9);
+    url_view.set_left_margin(10);
+    url_view.set_right_margin(10);
+    url_view.set_hexpand(true);
+    url_view.set_vexpand(true);
     let url_scroll = gtk::ScrolledWindow::new();
-    url_scroll.set_min_content_height(92);
-    url_scroll.set_vexpand(false);
+    url_scroll.add_css_class("entry-field");
+    url_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    url_scroll.set_size_request(-1, 46);
+    url_scroll.set_hexpand(true);
     url_scroll.set_child(Some(&url_view));
-    let url_frame = gtk::Frame::new(None);
-    url_frame.set_child(Some(&url_scroll));
-    page.append(&url_frame);
 
-    let grid = gtk::Grid::new();
-    grid.set_column_spacing(8);
-    grid.set_row_spacing(8);
-    grid.set_hexpand(true);
+    let download_btn = gtk::Button::with_label("Descargar");
+    download_btn.add_css_class("primary");
+    download_btn.set_size_request(-1, 46);
+    download_btn.set_valign(gtk::Align::Center);
 
-    let dest_label = gtk::Label::new(Some("Carpeta de destino:"));
-    dest_label.set_xalign(0.0);
+    url_row.append(&url_scroll);
+    url_row.append(&download_btn);
+    card.append(&url_row);
+
+    card.append(&field_label("Carpeta de destino"));
+    let dest_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let dest_entry = gtk::Entry::new();
+    dest_entry.add_css_class("entry-field");
     dest_entry.set_hexpand(true);
+    dest_entry.set_size_request(-1, 46);
     let choose_btn = gtk::Button::with_label("Elegir…");
-    grid.attach(&dest_label, 0, 0, 1, 1);
-    grid.attach(&dest_entry, 1, 0, 1, 1);
-    grid.attach(&choose_btn, 2, 0, 1, 1);
+    style_secondary(&choose_btn);
+    choose_btn.set_size_request(-1, 46);
+    dest_row.append(&dest_entry);
+    dest_row.append(&choose_btn);
+    card.append(&dest_row);
 
-    let preset_label = gtk::Label::new(Some("Formato:"));
-    preset_label.set_xalign(0.0);
+    card.append(&field_label("Formato"));
+    let format_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let preset_dd = gtk::DropDown::from_strings(Preset::LABELS);
-    preset_dd.set_halign(gtk::Align::Start);
-    grid.attach(&preset_label, 0, 1, 1, 1);
-    grid.attach(&preset_dd, 1, 1, 1, 1);
+    preset_dd.add_css_class("accent");
+    preset_dd.set_size_request(220, 46);
+    let format_btn = gtk::Button::with_label("Ver formatos");
+    style_secondary(&format_btn);
+    format_btn.set_size_request(-1, 46);
+    let clear_btn = gtk::Button::with_label("Limpiar enlaces");
+    style_secondary(&clear_btn);
+    clear_btn.set_size_request(-1, 46);
+    format_row.append(&preset_dd);
+    format_row.append(&format_btn);
+    format_row.append(&clear_btn);
+    card.append(&format_row);
 
-    let format_label = gtk::Label::new(Some("Formato específico (ID):"));
-    format_label.set_xalign(0.0);
-    let format_entry = gtk::Entry::builder()
-        .placeholder_text("opcional, ej. 137+140")
-        .max_width_chars(30)
-        .build();
-    format_entry.set_tooltip_text(Some(
-        "Si lo escribes, tiene prioridad sobre el formato elegido arriba.",
+    let expander_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    expander_box.add_css_class("expander-card");
+    expander_box.set_margin_top(4);
+    let expander = gtk::Expander::new(None);
+    let expander_label = gtk::Label::new(Some(
+        "Opciones avanzadas: ID de formato, metadatos, subtítulos, aria2c, cookies",
     ));
-    grid.attach(&format_label, 0, 2, 1, 1);
-    grid.attach(&format_entry, 1, 2, 1, 1);
+    expander_label.set_xalign(0.0);
+    expander_label.add_css_class("expander-title");
+    expander.set_label_widget(Some(&expander_label));
+    expander.set_expanded(false);
 
-    page.append(&grid);
-
-    let expander = gtk::Expander::new(Some(
-        "Opciones avanzadas (metadatos, subtítulos, aria2c, cookies)",
-    ));
     let opt_grid = gtk::Grid::new();
     opt_grid.set_column_spacing(12);
     opt_grid.set_row_spacing(8);
-    opt_grid.set_margin_top(8);
+    opt_grid.set_margin_top(10);
+    opt_grid.set_margin_bottom(12);
+    opt_grid.set_margin_start(6);
+    opt_grid.set_margin_end(6);
 
     let subs_check = gtk::CheckButton::with_label("Incrustar subtítulos si el video los tiene");
     let thumb_check = gtk::CheckButton::with_label("Incrustar miniatura del video");
-    let meta_check = gtk::CheckButton::with_label("Incrustar metadatos del video (título, autor, descripción, fecha)");
-    let sponsor_check = gtk::CheckButton::with_label("Eliminar segmentos patrocinados (SponsorBlock)");
-    let playlist_check = gtk::CheckButton::with_label("Descargar la lista de reproducción completa si el enlace es una lista");
+    let meta_check = gtk::CheckButton::with_label(
+        "Incrustar metadatos del video (título, autor, descripción, fecha)",
+    );
+    let sponsor_check =
+        gtk::CheckButton::with_label("Eliminar segmentos patrocinados (SponsorBlock)");
+    let playlist_check = gtk::CheckButton::with_label(
+        "Descargar la lista de reproducción completa si el enlace es una lista",
+    );
 
-    let sublangs_label = gtk::Label::new(Some("Idiomas de subtítulos:"));
-    sublangs_label.set_xalign(0.0);
+    let sublangs_label = field_label("Idiomas de subtítulos:");
     let sublangs_entry = gtk::Entry::builder()
         .placeholder_text("es.*,en.*")
         .hexpand(true)
         .build();
+    sublangs_entry.add_css_class("entry-field");
     sublangs_entry.set_tooltip_text(Some(
         "Sintaxis de yt-dlp: es.*,en.* incluye todas las variantes de español e inglés.",
     ));
 
+    let format_id_label = field_label("ID de formato (opcional):");
+    let format_entry = gtk::Entry::builder()
+        .placeholder_text("ej. 137+140")
+        .hexpand(true)
+        .build();
+    format_entry.add_css_class("entry-field");
+    format_entry.set_tooltip_text(Some(
+        "Si lo escribes, tiene prioridad sobre el formato elegido arriba.",
+    ));
+
     let aria2_check = gtk::CheckButton::with_label("Usar aria2c para descargar más rápido");
-    let conn_label = gtk::Label::new(Some("Conexiones por descarga:"));
-    conn_label.set_xalign(0.0);
+    let conn_label = field_label("Conexiones:");
     let conn_spin = gtk::SpinButton::with_range(1.0, 32.0, 1.0);
     conn_spin.set_value(16.0);
-
     let aria_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     aria_row.append(&aria2_check);
     aria_row.append(&conn_label);
     aria_row.append(&conn_spin);
 
-    let concurrent_label = gtk::Label::new(Some("Descargas simultáneas:"));
-    concurrent_label.set_xalign(0.0);
+    let concurrent_label = field_label("Descargas simultáneas:");
     let concurrent_spin = gtk::SpinButton::with_range(1.0, 10.0, 1.0);
     concurrent_spin.set_value(2.0);
     let concurrent_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     concurrent_row.append(&concurrent_label);
     concurrent_row.append(&concurrent_spin);
 
-    let extra_label = gtk::Label::new(Some("Argumentos adicionales de yt-dlp:"));
-    extra_label.set_xalign(0.0);
+    let extra_label = field_label("Argumentos adicionales de yt-dlp:");
     let extra_entry = gtk::Entry::builder()
         .placeholder_text("ej. --limit-rate 2M --write-description")
         .hexpand(true)
         .build();
+    extra_entry.add_css_class("entry-field");
 
     opt_grid.attach(&subs_check, 0, 0, 3, 1);
     opt_grid.attach(&sublangs_label, 0, 1, 1, 1);
@@ -996,46 +1556,33 @@ fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     opt_grid.attach(&meta_check, 0, 3, 3, 1);
     opt_grid.attach(&sponsor_check, 0, 4, 3, 1);
     opt_grid.attach(&playlist_check, 0, 5, 3, 1);
-    opt_grid.attach(&aria_row, 0, 6, 3, 1);
-    opt_grid.attach(&concurrent_row, 0, 7, 3, 1);
-    opt_grid.attach(&extra_label, 0, 8, 1, 1);
-    opt_grid.attach(&extra_entry, 1, 8, 2, 1);
+    opt_grid.attach(&format_id_label, 0, 6, 1, 1);
+    opt_grid.attach(&format_entry, 1, 6, 2, 1);
+    opt_grid.attach(&aria_row, 0, 7, 3, 1);
+    opt_grid.attach(&concurrent_row, 0, 8, 3, 1);
+    opt_grid.attach(&extra_label, 0, 9, 1, 1);
+    opt_grid.attach(&extra_entry, 1, 9, 2, 1);
+
     expander.set_child(Some(&opt_grid));
-    page.append(&expander);
+    expander_box.append(&expander);
+    card.append(&expander_box);
 
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let format_btn = gtk::Button::with_label("Ver formatos");
-    let download_btn = gtk::Button::with_label("Descargar");
-    download_btn.add_css_class("suggested-action");
-    let clear_btn = gtk::Button::with_label("Limpiar enlaces");
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    actions.append(&format_btn);
-    actions.append(&clear_btn);
-    actions.append(&spacer);
-    actions.append(&download_btn);
-    page.append(&actions);
+    page.append(&card);
 
-    let dl_title = gtk::Label::new(None);
-    dl_title.set_markup("<b>Descargas de esta sesión:</b>");
-    dl_title.set_xalign(0.0);
+    let dl_title = section_title("Descargas de esta sesión");
+    dl_title.set_margin_top(18);
+    dl_title.set_margin_bottom(10);
     page.append(&dl_title);
 
     let dl_list = gtk::ListBox::new();
     dl_list.set_selection_mode(gtk::SelectionMode::None);
-    let dl_scroll = gtk::ScrolledWindow::new();
-    dl_scroll.set_min_content_height(150);
-    dl_scroll.set_vexpand(true);
-    dl_scroll.set_child(Some(&dl_list));
-    let dl_frame = gtk::Frame::new(None);
-    dl_frame.set_child(Some(&dl_scroll));
-    page.append(&dl_frame);
+    page.append(&dl_list);
 
-    let info_label = gtk::Label::new(None);
-    info_label.set_xalign(0.0);
-    info_label.set_wrap(true);
-    info_label.set_opacity(0.7);
-    page.append(&info_label);
+    let dl_empty = gtk::Label::new(Some("Aún no hay descargas en esta sesión."));
+    dl_empty.set_xalign(0.0);
+    dl_empty.add_css_class("muted");
+    dl_empty.set_margin_start(4);
+    page.append(&dl_empty);
 
     ui_builder.url_view = Some(url_view);
     ui_builder.dest_entry = Some(dest_entry);
@@ -1056,31 +1603,68 @@ fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     ui_builder.download_btn = Some(download_btn);
     ui_builder.clear_btn = Some(clear_btn);
     ui_builder.dl_list = Some(dl_list);
-    ui_builder.info_label = Some(info_label);
+    ui_builder.dl_empty = Some(dl_empty);
 
     page
 }
 
 fn build_history_page(ui_builder: &mut UiBuilder) -> gtk::Box {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    page.set_margin_top(12);
-    page.set_margin_bottom(12);
-    page.set_margin_start(12);
-    page.set_margin_end(12);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.set_margin_top(28);
+    page.set_margin_bottom(28);
+    page.set_margin_start(28);
+    page.set_margin_end(28);
 
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let title = gtk::Label::new(None);
-    title.set_markup("<b>Historial de descargas</b>");
-    title.set_xalign(0.0);
-    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
+    let title = page_title("Historial de descargas");
+    title.set_margin_bottom(10);
+    page.append(&title);
+
+    let search_label = field_label("Buscar en el historial");
+    search_label.set_margin_bottom(6);
+    page.append(&search_label);
+
+    let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let hist_search = gtk::Entry::builder()
+        .placeholder_text("Título o enlace")
+        .hexpand(true)
+        .build();
+    hist_search.add_css_class("entry-field");
+    hist_search.set_size_request(-1, 46);
     let refresh_btn = gtk::Button::with_label("Actualizar");
+    style_secondary(&refresh_btn);
+    refresh_btn.set_size_request(-1, 46);
     let clear_btn = gtk::Button::with_label("Borrar todo");
-    top.append(&title);
-    top.append(&spacer);
-    top.append(&refresh_btn);
-    top.append(&clear_btn);
-    page.append(&top);
+    style_secondary(&clear_btn);
+    clear_btn.set_size_request(-1, 46);
+    search_row.append(&hist_search);
+    search_row.append(&refresh_btn);
+    search_row.append(&clear_btn);
+    page.append(&search_row);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    card.add_css_class("card");
+    card.set_vexpand(true);
+    card.set_margin_top(14);
+
+    let hist_stack = gtk::Stack::new();
+    hist_stack.set_vexpand(true);
+    hist_stack.set_hexpand(true);
+
+    let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    empty_box.set_valign(gtk::Align::Center);
+    empty_box.set_halign(gtk::Align::Center);
+    empty_box.set_vexpand(true);
+    let empty_title = gtk::Label::new(None);
+    empty_title.set_markup("<b>Todavía no hay descargas registradas</b>");
+    empty_title.add_css_class("section-title");
+    let empty_subtitle = muted_label("Cuando descargues un video, aparecerá aquí.");
+    let empty_btn = gtk::Button::with_label("Ir a Descargar");
+    empty_btn.add_css_class("primary");
+    empty_btn.set_halign(gtk::Align::Center);
+    empty_btn.set_margin_top(6);
+    empty_box.append(&empty_title);
+    empty_box.append(&empty_subtitle);
+    empty_box.append(&empty_btn);
 
     let hist_list = gtk::ListBox::new();
     hist_list.set_selection_mode(gtk::SelectionMode::None);
@@ -1088,86 +1672,91 @@ fn build_history_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     scroll.set_vexpand(true);
     scroll.set_hexpand(true);
     scroll.set_child(Some(&hist_list));
-    let frame = gtk::Frame::new(None);
-    frame.set_child(Some(&scroll));
-    page.append(&frame);
+
+    hist_stack.add_named(&empty_box, Some("empty"));
+    hist_stack.add_named(&scroll, Some("list"));
+    hist_stack.set_visible_child_name("empty");
+    card.append(&hist_stack);
+    page.append(&card);
 
     ui_builder.hist_list = Some(hist_list);
+    ui_builder.hist_stack = Some(hist_stack);
+    ui_builder.hist_search = Some(hist_search);
     ui_builder.hist_refresh_btn = Some(refresh_btn);
     ui_builder.hist_clear_btn = Some(clear_btn);
+    ui_builder.hist_empty_btn = Some(empty_btn);
     page
 }
 
 fn build_cookies_page(ui_builder: &mut UiBuilder) -> gtk::Box {
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    page.set_margin_top(12);
-    page.set_margin_bottom(12);
-    page.set_margin_start(12);
-    page.set_margin_end(12);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.set_margin_top(28);
+    page.set_margin_bottom(28);
+    page.set_margin_start(28);
+    page.set_margin_end(28);
 
-    let intro = gtk::Label::new(Some(
-        "Las cookies sirven para descargar videos privados, con restricción de edad o que requieren iniciar sesión. \
-         Puedes usar un archivo cookies.txt en formato Netscape o extraer las cookies directamente de un navegador instalado \
-         (Firefox, Brave, Chrome, Chromium, Edge, Opera, Vivaldi o Whale).",
-    ));
-    intro.set_xalign(0.0);
-    intro.set_wrap(true);
+    let title = page_title("Galletas (cookies)");
+    title.set_margin_bottom(8);
+    page.append(&title);
+
+    let intro = muted_label(
+        "Sirven para videos privados, con restricción de edad o que requieren iniciar sesión. Usa una de estas dos opciones.",
+    );
+    intro.set_margin_bottom(14);
     page.append(&intro);
 
-    let file_title = gtk::Label::new(None);
-    file_title.set_markup("<b>Archivo de cookies</b>");
-    file_title.set_xalign(0.0);
-    page.append(&file_title);
+    let file_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    file_card.add_css_class("card");
+    file_card.append(&section_title("Desde un archivo"));
+    file_card.append(&field_label("cookies.txt (formato Netscape)"));
 
-    let file_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let cookies_entry = gtk::Entry::new();
-    cookies_entry.set_hexpand(true);
-    cookies_entry.set_placeholder_text(Some("Ruta a cookies.txt (formato Netscape)"));
+    let file_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let cookies_entry = gtk::Entry::builder()
+        .placeholder_text("Ruta al archivo")
+        .hexpand(true)
+        .build();
+    cookies_entry.add_css_class("entry-field");
+    cookies_entry.set_size_request(-1, 46);
     let choose_btn = gtk::Button::with_label("Elegir…");
+    style_secondary(&choose_btn);
+    choose_btn.set_size_request(-1, 46);
     let clear_btn = gtk::Button::with_label("Quitar");
+    style_secondary(&clear_btn);
+    clear_btn.set_size_request(-1, 46);
     file_row.append(&cookies_entry);
     file_row.append(&choose_btn);
     file_row.append(&clear_btn);
-    page.append(&file_row);
+    file_card.append(&file_row);
+    page.append(&file_card);
 
-    let browser_title = gtk::Label::new(None);
-    browser_title.set_markup("<b>Extraer cookies directamente del navegador</b>");
-    browser_title.set_xalign(0.0);
-    page.append(&browser_title);
+    let browser_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    browser_card.add_css_class("card");
+    browser_card.set_margin_top(14);
+    browser_card.append(&section_title("Desde un navegador"));
+    browser_card.append(&field_label("Navegador"));
 
-    let browser_grid = gtk::Grid::new();
-    browser_grid.set_column_spacing(8);
-    browser_grid.set_row_spacing(8);
-
-    let browser_label = gtk::Label::new(Some("Navegador:"));
-    browser_label.set_xalign(0.0);
     let browser_dd = gtk::DropDown::from_strings(BROWSER_LABELS);
     browser_dd.set_halign(gtk::Align::Start);
-    browser_grid.attach(&browser_label, 0, 0, 1, 1);
-    browser_grid.attach(&browser_dd, 1, 0, 1, 1);
+    browser_dd.set_size_request(140, 42);
+    browser_card.append(&browser_dd);
 
-    let profile_label = gtk::Label::new(Some("Perfil (opcional):"));
-    profile_label.set_xalign(0.0);
+    browser_card.append(&field_label("Perfil (opcional)"));
     let profile_entry = gtk::Entry::builder()
         .placeholder_text("ej. default-release, o ruta al perfil")
         .hexpand(true)
         .build();
+    profile_entry.add_css_class("entry-field");
     profile_entry.set_tooltip_text(Some(
         "Se pasa a yt-dlp como navegador:perfil. Déjalo vacío para usar el perfil predeterminado.",
     ));
-    browser_grid.attach(&profile_label, 0, 1, 1, 1);
-    browser_grid.attach(&profile_entry, 1, 1, 1, 1);
-    page.append(&browser_grid);
+    browser_card.append(&profile_entry);
 
-    let note = gtk::Label::new(Some(
-        "Nota: si la extracción del navegador falla, cierra el navegador e inténtalo de nuevo, \
-         o elige un archivo cookies.txt. Firefox suele funcionar mejor con su perfil predeterminado. \
-         En los navegadores basados en Chromium puede pedir la contraseña del llavero del sistema.",
-    ));
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    note.set_opacity(0.75);
-    page.append(&note);
+    let note = muted_label(
+        "Si la extracción falla, cierra el navegador e inténtalo de nuevo, o usa un archivo cookies.txt. Firefox suele funcionar mejor con su perfil predeterminado. Los navegadores basados en Chromium pueden pedir la contraseña del llavero.",
+    );
+    note.set_margin_top(4);
+    browser_card.append(&note);
+    page.append(&browser_card);
 
     ui_builder.cookies_entry = Some(cookies_entry);
     ui_builder.cookie_choose_btn = Some(choose_btn);
@@ -1177,88 +1766,72 @@ fn build_cookies_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     page
 }
 
-#[derive(Default)]
-struct UiBuilder {
-    url_view: Option<gtk::TextView>,
-    dest_entry: Option<gtk::Entry>,
-    choose_dest_btn: Option<gtk::Button>,
-    preset_dd: Option<gtk::DropDown>,
-    format_entry: Option<gtk::Entry>,
-    subs_check: Option<gtk::CheckButton>,
-    thumb_check: Option<gtk::CheckButton>,
-    meta_check: Option<gtk::CheckButton>,
-    sponsor_check: Option<gtk::CheckButton>,
-    playlist_check: Option<gtk::CheckButton>,
-    sublangs_entry: Option<gtk::Entry>,
-    aria2_check: Option<gtk::CheckButton>,
-    conn_spin: Option<gtk::SpinButton>,
-    concurrent_spin: Option<gtk::SpinButton>,
-    extra_entry: Option<gtk::Entry>,
-    format_btn: Option<gtk::Button>,
-    download_btn: Option<gtk::Button>,
-    clear_btn: Option<gtk::Button>,
-    dl_list: Option<gtk::ListBox>,
-    info_label: Option<gtk::Label>,
-    hist_list: Option<gtk::ListBox>,
-    hist_refresh_btn: Option<gtk::Button>,
-    hist_clear_btn: Option<gtk::Button>,
-    cookies_entry: Option<gtk::Entry>,
-    cookie_choose_btn: Option<gtk::Button>,
-    cookie_clear_btn: Option<gtk::Button>,
-    browser_dd: Option<gtk::DropDown>,
-    profile_entry: Option<gtk::Entry>,
+fn wrap_scrolled(page: &gtk::Box) -> gtk::ScrolledWindow {
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    scroll.set_child(Some(page));
+    scroll
 }
 
 fn build_ui(app: &gtk::Application) {
     gtk::Window::set_default_icon_name("deoiindlp");
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(true);
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(APP_CSS);
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
     let mut builder = UiBuilder::default();
+    let sidebar = build_sidebar(&mut builder);
     let download_page = build_download_page(&mut builder);
     let history_page = build_history_page(&mut builder);
     let cookies_page = build_cookies_page(&mut builder);
 
+    let download_scroll = wrap_scrolled(&download_page);
+    let cookies_scroll = wrap_scrolled(&cookies_page);
+
     let stack = gtk::Stack::new();
-    stack.add_titled(&download_page, Some("download"), "Descargar");
-    stack.add_titled(&history_page, Some("history"), "Historial");
-    stack.add_titled(&cookies_page, Some("cookies"), "Galletas");
+    stack.add_named(&download_scroll, Some("download"));
+    stack.add_named(&history_page, Some("history"));
+    stack.add_named(&cookies_scroll, Some("cookies"));
     stack.set_hexpand(true);
     stack.set_vexpand(true);
     stack.set_visible_child_name("download");
 
-    let switcher = gtk::StackSwitcher::new();
-    switcher.set_stack(Some(&stack));
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    root.add_css_class("app-root");
+    root.append(&sidebar);
+    root.append(&stack);
 
     let header = gtk::HeaderBar::new();
-    header.set_title_widget(Some(&switcher));
+    header.set_show_title_buttons(true);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title(APP_TITLE)
-        .default_width(980)
-        .default_height(800)
+        .default_width(1120)
+        .default_height(820)
         .build();
     window.set_titlebar(Some(&header));
-    window.set_child(Some(&stack));
+    window.set_child(Some(&root));
 
     let aria_available = resolve_aria2c().is_some();
-    let has_node = command_exists("node");
-    let info_text = format!(
-        "yt-dlp: {} · ffmpeg: {} · node: {} · aria2c: {}",
-        yt_dlp_version().unwrap_or_else(|| "no encontrado".to_string()),
-        if command_exists("ffmpeg") {
-            "disponible"
-        } else {
-            "no encontrado"
-        },
-        if has_node { "disponible" } else { "no encontrado" },
-        match resolve_aria2c() {
-            Some(path) => format!("disponible ({})", path.display()),
-            None => "no encontrado".to_string(),
-        }
-    );
 
     let ui = Rc::new(Ui {
         window: window.clone(),
         stack,
+        nav_download: builder.nav_download.take().unwrap(),
+        nav_history: builder.nav_history.take().unwrap(),
+        nav_cookies: builder.nav_cookies.take().unwrap(),
         url_view: builder.url_view.take().unwrap(),
         dest_entry: builder.dest_entry.take().unwrap(),
         preset_dd: builder.preset_dd.take().unwrap(),
@@ -1277,9 +1850,11 @@ fn build_ui(app: &gtk::Application) {
         browser_dd: builder.browser_dd.take().unwrap(),
         profile_entry: builder.profile_entry.take().unwrap(),
         dl_list: builder.dl_list.take().unwrap(),
+        dl_empty: builder.dl_empty.take().unwrap(),
         hist_list: builder.hist_list.take().unwrap(),
+        hist_stack: builder.hist_stack.take().unwrap(),
+        hist_search: builder.hist_search.take().unwrap(),
         format_btn: builder.format_btn.take().unwrap(),
-        info_label: builder.info_label.take().unwrap(),
     });
 
     // Apply loaded settings to widgets.
@@ -1304,7 +1879,6 @@ fn build_ui(app: &gtk::Application) {
     ui.browser_dd
         .set_selected(settings.browser_index.min(BROWSER_LABELS.len() as u32 - 1));
     ui.profile_entry.set_text(&settings.browser_profile);
-    ui.info_label.set_text(&info_text);
 
     let history = History::open_default()
         .or_else(|_| History::open_in_memory())
@@ -1320,6 +1894,27 @@ fn build_ui(app: &gtk::Application) {
         settings,
         sender,
     }));
+
+    // Sidebar navigation.
+    {
+        let ui_c = ui.clone();
+        ui.nav_download.connect_clicked(move |_| {
+            ui_c.show_page("download");
+        });
+        let ui_c = ui.clone();
+        ui.nav_history.connect_clicked(move |_| {
+            ui_c.show_page("history");
+        });
+        let ui_c = ui.clone();
+        ui.nav_cookies.connect_clicked(move |_| {
+            ui_c.show_page("cookies");
+        });
+        let ui_c = ui.clone();
+        builder.hist_empty_btn.take().unwrap().connect_clicked(move |_| {
+            ui_c.show_page("download");
+        });
+        ui.show_page("download");
+    }
 
     // Destination folder chooser.
     {
@@ -1399,8 +1994,14 @@ fn build_ui(app: &gtk::Application) {
             });
     }
 
-    // History refresh and clear.
+    // History search, refresh and clear.
     {
+        let ui_c = ui.clone();
+        let state_c = state.clone();
+        ui.hist_search.connect_changed(move |_| {
+            refresh_history(&ui_c, &state_c);
+        });
+
         let ui_c = ui.clone();
         let state_c = state.clone();
         builder
@@ -1462,7 +2063,6 @@ fn build_ui(app: &gtk::Application) {
             };
             let settings = collect_settings(&ui_c);
             let sender = state_c.borrow().sender.clone();
-            let ui_b = ui_c.clone();
             ui_c.format_btn.set_sensitive(false);
             ui_c.format_btn.set_label("Analizando…");
             std::thread::spawn(move || {
@@ -1477,7 +2077,6 @@ fn build_ui(app: &gtk::Application) {
                     command_exists("node"),
                 );
                 let _ = sender.send(Event::Formats { url, result });
-                let _ = ui_b;
             });
         });
     }
@@ -1534,8 +2133,10 @@ fn build_ui(app: &gtk::Application) {
                 let tmp = std::env::temp_dir();
                 let title_file = tmp.join(format!("deoiindlp-{id}-title.txt"));
                 let path_file = tmp.join(format!("deoiindlp-{id}-path.txt"));
+                let meta_file = tmp.join(format!("deoiindlp-{id}-meta.txt"));
                 let _ = std::fs::remove_file(&title_file);
                 let _ = std::fs::remove_file(&path_file);
+                let _ = std::fs::remove_file(&meta_file);
 
                 let request = DownloadRequest {
                     urls: vec![url.clone()],
@@ -1559,21 +2160,24 @@ fn build_ui(app: &gtk::Application) {
                     extra_args: extra_args.clone(),
                     title_file,
                     path_file,
+                    meta_file,
                     has_node,
                 };
                 let pgid = Arc::new(Mutex::new(None));
-                let (row, status_label, detail_label, progress, cancel_btn) =
-                    build_download_row(&url);
-                ui_c.dl_list.append(&row);
+                let widgets = build_download_row(&url);
+                ui_c.dl_list.append(&widgets.row);
                 st.jobs.insert(
                     id,
                     JobUi {
-                        row,
-                        status_label,
-                        detail_label,
-                        progress,
-                        cancel_btn: cancel_btn.clone(),
+                        row: widgets.row,
+                        title_label: widgets.title_label,
+                        status_label: widgets.status_label,
+                        detail_label: widgets.detail_label,
+                        progress: widgets.progress,
+                        cancel_btn: widgets.cancel_btn.clone(),
                         pgid: pgid.clone(),
+                        channel: String::new(),
+                        status_text: "En cola".to_string(),
                     },
                 );
                 st.pending.push_back(PendingJob {
@@ -1584,7 +2188,10 @@ fn build_ui(app: &gtk::Application) {
                     mode: preset.label().to_string(),
                     destination: settings.destination.clone(),
                 });
+                drop(st);
+                ui_c.update_downloads_placeholder(&state_c);
 
+                let cancel_btn = widgets.cancel_btn;
                 let ui_btn = ui_c.clone();
                 let state_btn = state_c.clone();
                 cancel_btn.connect_clicked(move |btn| {
@@ -1597,6 +2204,8 @@ fn build_ui(app: &gtk::Application) {
                         if let Some(job) = st.jobs.remove(&id) {
                             ui_btn.dl_list.remove(&job.row);
                         }
+                        drop(st);
+                        ui_btn.update_downloads_placeholder(&state_btn);
                         return;
                     }
 
@@ -1606,6 +2215,8 @@ fn build_ui(app: &gtk::Application) {
                         if let Some(job) = st.jobs.remove(&id) {
                             ui_btn.dl_list.remove(&job.row);
                         }
+                        drop(st);
+                        ui_btn.update_downloads_placeholder(&state_btn);
                         return;
                     }
 
@@ -1615,8 +2226,8 @@ fn build_ui(app: &gtk::Application) {
                         .and_then(|job| job.pgid.lock().ok().and_then(|g| *g));
                     if let Some(pid) = pid {
                         st.cancelled.insert(id);
-                        if let Some(job) = st.jobs.get(&id) {
-                            job.status_label.set_text("Cancelando...");
+                        if let Some(job) = st.jobs.get_mut(&id) {
+                            set_job_status(job, "Cancelando...");
                         }
                         #[cfg(unix)]
                         unsafe {
@@ -1650,6 +2261,7 @@ fn build_ui(app: &gtk::Application) {
     }
 
     refresh_history(&ui, &state);
+    ui.update_downloads_placeholder(&state);
     window.present();
 }
 
