@@ -1,12 +1,15 @@
 mod history;
+mod requirements;
 mod ytdlp;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
 use history::{History, HistoryEntry};
+use requirements::{PackageManager, build_install_command, missing_tools};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -507,6 +510,11 @@ struct Ui {
     hist_stack: gtk::Stack,
     hist_search: gtk::Entry,
     format_btn: gtk::Button,
+    req_ytdlp_label: gtk::Label,
+    req_tools_label: gtk::Label,
+    req_state_label: gtk::Label,
+    install_req_btn: gtk::Button,
+    install_in_progress: Cell<bool>,
 }
 
 impl Ui {
@@ -2310,6 +2318,10 @@ struct UiBuilder {
     cookie_clear_btn: Option<gtk::Button>,
     browser_dd: Option<gtk::DropDown>,
     profile_entry: Option<gtk::Entry>,
+    req_ytdlp_label: Option<gtk::Label>,
+    req_tools_label: Option<gtk::Label>,
+    req_state_label: Option<gtk::Label>,
+    install_req_btn: Option<gtk::Button>,
 }
 
 fn join_spanish(items: &[&str]) -> String {
@@ -2320,6 +2332,326 @@ fn join_spanish(items: &[&str]) -> String {
             let (last, rest) = items.split_last().unwrap();
             format!("{} y {}", rest.join(", "), last)
         }
+    }
+}
+
+struct RequirementSummary {
+    ytdlp_line: String,
+    tools_line: String,
+    state_line: String,
+    missing: Vec<&'static str>,
+}
+
+fn missing_requirements() -> Vec<&'static str> {
+    let ytdlp_available = yt_dlp_version().is_some();
+    missing_tools(|tool| match tool {
+        "yt-dlp" => ytdlp_available,
+        "ffmpeg" => command_exists("ffmpeg"),
+        "node" => command_exists("node"),
+        "aria2c" => resolve_aria2c().is_some(),
+        _ => true,
+    })
+}
+
+fn requirement_summary() -> RequirementSummary {
+    let ytdlp_version = yt_dlp_version();
+    let ytdlp_line = match &ytdlp_version {
+        Some(version) => format!("yt-dlp {version}"),
+        None => "yt-dlp no encontrado".to_string(),
+    };
+
+    let tools = [
+        ("ffmpeg", command_exists("ffmpeg")),
+        ("node", command_exists("node")),
+        ("aria2c", resolve_aria2c().is_some()),
+    ];
+    let available: Vec<&str> = tools
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(name, _)| *name)
+        .collect();
+    let mut missing: Vec<&'static str> = Vec::new();
+    if ytdlp_version.is_none() {
+        missing.push("yt-dlp");
+    }
+    for (name, ok) in tools {
+        if !ok {
+            missing.push(name);
+        }
+    }
+
+    let tools_line = if available.is_empty() {
+        "ninguna herramienta disponible".to_string()
+    } else {
+        join_spanish(&available)
+    };
+    let state_line = if missing.is_empty() {
+        "disponibles".to_string()
+    } else {
+        format!("faltan: {}", missing.join(", "))
+    };
+
+    RequirementSummary {
+        ytdlp_line,
+        tools_line,
+        state_line,
+        missing,
+    }
+}
+
+fn refresh_requirements(ui: &Ui) {
+    let summary = requirement_summary();
+    ui.req_ytdlp_label.set_text(&summary.ytdlp_line);
+    ui.req_tools_label.set_text(&summary.tools_line);
+    ui.req_state_label.set_text(&summary.state_line);
+    ui.install_req_btn.set_visible(!summary.missing.is_empty());
+    ui.install_req_btn
+        .set_sensitive(!ui.install_in_progress.get());
+}
+
+enum InstallMessage {
+    Line(String),
+    Done { success: bool, detail: String },
+}
+
+fn show_install_requirements(ui: &Rc<Ui>) {
+    if ui.install_in_progress.get() {
+        return;
+    }
+    let missing = missing_requirements();
+    if missing.is_empty() {
+        refresh_requirements(ui);
+        return;
+    }
+    let Some(manager) = PackageManager::detect() else {
+        show_error(
+            &ui.window,
+            "No se detectó el gestor de paquetes",
+            "Se admite apt-get, dnf, pacman o zypper. Instala las herramientas manualmente.",
+        );
+        return;
+    };
+    let packages = manager.packages_for(&missing);
+    if packages.is_empty() {
+        return;
+    }
+    let detail = format!(
+        "Herramientas que faltan: {}.\nSe instalarán con {}: {}.\n\nEl sistema pedirá la contraseña de administrador.",
+        missing.join(", "),
+        manager.binary(),
+        packages.join(", ")
+    );
+    let dialog = gtk::AlertDialog::builder()
+        .message("Instalar requisitos faltantes")
+        .detail(detail)
+        .buttons(["Cancelar", "Instalar"])
+        .cancel_button(0)
+        .default_button(1)
+        .build();
+    let ui_c = ui.clone();
+    dialog.choose(
+        Some(&ui.window),
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            if let Ok(choice) = result {
+                if choice == 1 {
+                    start_requirement_install(&ui_c, manager, packages);
+                }
+            }
+        },
+    );
+}
+
+fn start_requirement_install(
+    ui: &Rc<Ui>,
+    manager: PackageManager,
+    packages: Vec<String>,
+) {
+    if ui.install_in_progress.replace(true) {
+        return;
+    }
+    ui.install_req_btn.set_sensitive(false);
+
+    let privileged = unsafe { libc::geteuid() != 0 };
+    let mut command = match build_install_command(manager, &packages, privileged) {
+        Ok(command) => command,
+        Err(err) => {
+            ui.install_in_progress.set(false);
+            refresh_requirements(ui);
+            show_error(&ui.window, "No se pudo iniciar la instalación", &err);
+            return;
+        }
+    };
+
+    let window = gtk::Window::builder()
+        .title("Instalando requisitos")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(680)
+        .default_height(420)
+        .build();
+    window.set_deletable(false);
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    page.set_margin_top(20);
+    page.set_margin_bottom(20);
+    page.set_margin_start(20);
+    page.set_margin_end(20);
+
+    let heading = page_title("Instalando requisitos");
+    page.append(&heading);
+
+    let status_label = gtk::Label::new(Some(
+        "Ejecutando el gestor de paquetes. Escribe la contraseña si el sistema la pide.",
+    ));
+    status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.add_css_class("detail-label");
+    page.append(&status_label);
+
+    let spinner_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let spinner = gtk::Spinner::new();
+    spinner.start();
+    spinner_row.append(&spinner);
+    let packages_label = gtk::Label::new(Some(&format!("Paquetes: {}", packages.join(", "))));
+    packages_label.set_xalign(0.0);
+    spinner_row.append(&packages_label);
+    page.append(&spinner_row);
+
+    let log_view = gtk::TextView::new();
+    log_view.set_editable(false);
+    log_view.set_cursor_visible(false);
+    log_view.set_monospace(true);
+    log_view.set_wrap_mode(gtk::WrapMode::WordChar);
+    let log_scroll = gtk::ScrolledWindow::new();
+    log_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    log_scroll.set_vexpand(true);
+    log_scroll.set_hexpand(true);
+    log_scroll.add_css_class("entry-field");
+    log_scroll.set_child(Some(&log_view));
+    page.append(&log_scroll);
+
+    let close_btn = gtk::Button::with_label("Cerrar");
+    close_btn.add_css_class("secondary");
+    close_btn.set_halign(gtk::Align::End);
+    close_btn.set_sensitive(false);
+    let window_c = window.clone();
+    close_btn.connect_clicked(move |_| window_c.close());
+    page.append(&close_btn);
+
+    window.set_child(Some(&page));
+    window.present();
+
+    let (sender, receiver) = mpsc::channel::<InstallMessage>();
+    std::thread::spawn(move || {
+        let result = run_install_command(&mut command, &sender);
+        let (success, detail) = match result {
+            Ok(()) => (true, String::new()),
+            Err(err) => (false, err),
+        };
+        let _ = sender.send(InstallMessage::Done { success, detail });
+    });
+
+    let ui_p = ui.clone();
+    let spinner_c = spinner.clone();
+    let status_c = status_label.clone();
+    let log_view_c = log_view.clone();
+    let close_btn_c = close_btn.clone();
+    let window_c = window.clone();
+    gtk::glib::timeout_add_local(Duration::from_millis(100), move || {
+        let mut finished: Option<(bool, String)> = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(InstallMessage::Line(line)) => {
+                    let buffer = log_view_c.buffer();
+                    let mut end = buffer.end_iter();
+                    buffer.insert(&mut end, &(line + "\n"));
+                    let mark = buffer.create_mark(None, &buffer.end_iter(), false);
+                    log_view_c.scroll_mark_onscreen(&mark);
+                    buffer.delete_mark(&mark);
+                }
+                Ok(InstallMessage::Done { success, detail }) => {
+                    finished = Some((success, detail));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some((
+                        false,
+                        "La instalación se interrumpió inesperadamente.".to_string(),
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some((success, detail)) = finished {
+            spinner_c.stop();
+            spinner_c.set_visible(false);
+            window_c.set_deletable(true);
+            close_btn_c.set_sensitive(true);
+            ui_p.install_in_progress.set(false);
+            if success {
+                status_c.set_text("Requisitos instalados correctamente.");
+                refresh_requirements(&ui_p);
+                let aria_available = resolve_aria2c().is_some();
+                ui_p.aria2_check.set_sensitive(aria_available);
+                if aria_available && !ui_p.aria2_check.is_active() {
+                    ui_p.aria2_check.set_active(true);
+                }
+            } else {
+                status_c.set_text(&format!("La instalación no se completó: {detail}"));
+                refresh_requirements(&ui_p);
+            }
+            return gtk::glib::ControlFlow::Break;
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
+
+fn spawn_install_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    sender: Sender<InstallMessage>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            let _ = sender.send(InstallMessage::Line(line));
+        }
+    })
+}
+
+fn run_install_command(
+    command: &mut Command,
+    sender: &Sender<InstallMessage>,
+) -> Result<(), String> {
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("No se pudo ejecutar el gestor de paquetes: {err}"))?;
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|out| spawn_install_reader(out, sender.clone()));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|err| spawn_install_reader(err, sender.clone()));
+
+    let status = child
+        .wait()
+        .map_err(|err| format!("Error esperando a la instalación: {err}"))?;
+    if let Some(handle) = out_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = err_handle {
+        let _ = handle.join();
+    }
+    if status.success() {
+        Ok(())
+    } else {
+        let code = status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "desconocido".to_string());
+        Err(format!("El gestor de paquetes terminó con código {code}."))
     }
 }
 
@@ -2360,48 +2692,30 @@ fn build_sidebar(ui_builder: &mut UiBuilder) -> gtk::Box {
     footer.set_margin_end(16);
     footer.set_margin_bottom(22);
 
-    let ytdlp_line = match yt_dlp_version() {
-        Some(version) => format!("yt-dlp {version}"),
-        None => "yt-dlp no encontrado".to_string(),
-    };
-    let tools = [
-        ("ffmpeg", command_exists("ffmpeg")),
-        ("node", command_exists("node")),
-        ("aria2c", resolve_aria2c().is_some()),
-    ];
-    let available: Vec<&str> = tools
-        .iter()
-        .filter(|(_, ok)| *ok)
-        .map(|(name, _)| *name)
-        .collect();
-    let missing: Vec<&str> = tools
-        .iter()
-        .filter(|(_, ok)| !*ok)
-        .map(|(name, _)| *name)
-        .collect();
-    let tools_line = if available.is_empty() {
-        "ninguna herramienta disponible".to_string()
-    } else {
-        join_spanish(&available)
-    };
-    let state_line = if missing.is_empty() {
-        "disponibles".to_string()
-    } else {
-        format!("faltan: {}", missing.join(", "))
-    };
-
-    for line in [ytdlp_line, tools_line, state_line] {
-        let label = gtk::Label::new(Some(&line));
+    let req_ytdlp_label = gtk::Label::new(None);
+    let req_tools_label = gtk::Label::new(None);
+    let req_state_label = gtk::Label::new(None);
+    for label in [&req_ytdlp_label, &req_tools_label, &req_state_label] {
         label.set_xalign(0.0);
         label.set_wrap(true);
         label.add_css_class("footer-label");
-        footer.append(&label);
+        footer.append(label);
     }
+
+    let install_req_btn = gtk::Button::with_label("Instalar requisitos");
+    install_req_btn.add_css_class("secondary");
+    install_req_btn.set_margin_top(8);
+    install_req_btn.set_halign(gtk::Align::Start);
+    footer.append(&install_req_btn);
     sidebar.append(&footer);
 
     ui_builder.nav_download = Some(nav_download);
     ui_builder.nav_history = Some(nav_history);
     ui_builder.nav_cookies = Some(nav_cookies);
+    ui_builder.req_ytdlp_label = Some(req_ytdlp_label);
+    ui_builder.req_tools_label = Some(req_tools_label);
+    ui_builder.req_state_label = Some(req_state_label);
+    ui_builder.install_req_btn = Some(install_req_btn);
     sidebar
 }
 
@@ -2910,9 +3224,21 @@ fn build_ui(app: &gtk::Application) {
         hist_stack: builder.hist_stack.take().unwrap(),
         hist_search: builder.hist_search.take().unwrap(),
         format_btn: builder.format_btn.take().unwrap(),
+        req_ytdlp_label: builder.req_ytdlp_label.take().unwrap(),
+        req_tools_label: builder.req_tools_label.take().unwrap(),
+        req_state_label: builder.req_state_label.take().unwrap(),
+        install_req_btn: builder.install_req_btn.take().unwrap(),
+        install_in_progress: Cell::new(false),
     });
 
     ui.add_window.set_transient_for(Some(&ui.window));
+    refresh_requirements(&ui);
+    {
+        let ui_c = ui.clone();
+        ui.install_req_btn.connect_clicked(move |_| {
+            show_install_requirements(&ui_c);
+        });
+    }
 
     // Apply loaded settings to widgets.
     let settings = Settings::load();

@@ -50,6 +50,8 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 - GTK 4.10 o superior y SQLite 3.
 - Opcional: `aria2c` (la AppImage y el .deb ya lo incluyen).
 
+Si falta alguna herramienta, la barra lateral muestra el botón **Instalar requisitos**, que instala los paquetes con el gestor del sistema (`apt-get`, `dnf`, `pacman` o `zypper`) pidiendo permisos con `pkexec`.
+
 ## Instalación
 
 ### Paquete .deb (Ubuntu/Debian y derivados)
