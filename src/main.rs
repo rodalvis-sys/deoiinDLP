@@ -192,6 +192,26 @@ expander {
     font-weight: 500;
     color: #f0eaf7;
 }
+button.icon-button {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: #c7bfd4;
+    padding: 6px;
+    min-width: 30px;
+    min-height: 30px;
+    border-radius: 8px;
+    text-shadow: none;
+}
+button.icon-button:hover {
+    background-color: #2a2336;
+    color: #f4effa;
+}
+button.icon-button:disabled {
+    color: #5a5168;
+}
 progressbar trough {
     background-color: #3a304b;
     border-radius: 6px;
@@ -322,13 +342,66 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    Pause,
+    Cancel,
+}
+
+#[derive(Clone)]
 struct PendingJob {
     id: u64,
     url: String,
     request: DownloadRequest,
     pgid: Arc<Mutex<Option<i32>>>,
+    stop: Arc<Mutex<Option<StopReason>>>,
     mode: String,
     destination: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedJob {
+    id: u64,
+    url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    channel: String,
+    request: DownloadRequest,
+    mode: String,
+    destination: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PersistedQueue {
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    jobs: Vec<PersistedJob>,
+}
+
+impl PendingJob {
+    fn from_persisted(job: PersistedJob) -> Self {
+        Self {
+            id: job.id,
+            url: job.url,
+            request: job.request,
+            pgid: Arc::new(Mutex::new(None)),
+            stop: Arc::new(Mutex::new(None)),
+            mode: job.mode,
+            destination: job.destination,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobPhase {
+    Queued,
+    Running,
+    Paused,
+    Done,
 }
 
 struct JobUi {
@@ -338,18 +411,21 @@ struct JobUi {
     status_label: gtk::Label,
     detail_label: gtk::Label,
     progress: gtk::ProgressBar,
+    pause_btn: gtk::Button,
     cancel_btn: gtk::Button,
     pgid: Arc<Mutex<Option<i32>>>,
     channel: String,
     status_text: String,
+    phase: JobPhase,
 }
 
 struct AppState {
     next_id: u64,
     running: usize,
     pending: VecDeque<PendingJob>,
+    paused: Vec<PendingJob>,
+    running_jobs: HashMap<u64, PendingJob>,
     jobs: HashMap<u64, JobUi>,
-    cancelled: HashSet<u64>,
     thumbs_pending: HashSet<i64>,
     thumbs_failed: HashSet<i64>,
     history: History,
@@ -371,6 +447,9 @@ enum Event {
         id: u64,
         text: String,
     },
+    Paused {
+        job: PendingJob,
+    },
     Finished {
         id: u64,
         url: String,
@@ -379,6 +458,7 @@ enum Event {
         destination: String,
         mode: String,
         success: bool,
+        cancelled: bool,
         error: String,
     },
     Formats {
@@ -508,6 +588,104 @@ fn job_thumb_jpg(job_id: u64) -> PathBuf {
 
 fn history_thumb_path(entry_id: i64) -> PathBuf {
     thumbs_cache_dir().join(format!("hist-{entry_id}.jpg"))
+}
+
+fn queue_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local").join("state"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("deoiindlp").join("queue.json")
+}
+
+fn load_queue() -> PersistedQueue {
+    std::fs::read_to_string(queue_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<PersistedQueue>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_queue(state: &AppState) {
+    let mut jobs: Vec<PersistedJob> = Vec::new();
+    let mut push_job = |job: &PendingJob, paused: bool| {
+        let (title, channel) = state
+            .jobs
+            .get(&job.id)
+            .map(|job_ui| {
+                (
+                    job_ui.title_label.text().to_string(),
+                    job_ui.channel.clone(),
+                )
+            })
+            .unwrap_or_default();
+        jobs.push(PersistedJob {
+            id: job.id,
+            url: job.url.clone(),
+            title,
+            channel,
+            request: job.request.clone(),
+            mode: job.mode.clone(),
+            destination: job.destination.clone(),
+            paused,
+        });
+    };
+    let mut running: Vec<&PendingJob> = state.running_jobs.values().collect();
+    running.sort_by_key(|job| job.id);
+    for job in running {
+        push_job(job, false);
+    }
+    for job in &state.pending {
+        push_job(job, false);
+    }
+    for job in &state.paused {
+        push_job(job, true);
+    }
+    let queue = PersistedQueue {
+        next_id: state.next_id,
+        jobs,
+    };
+    let path = queue_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&queue) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn current_stop(job: &PendingJob) -> Option<StopReason> {
+    job.stop.lock().ok().and_then(|guard| *guard)
+}
+
+fn terminate_process_group(pid: i32) {
+    #[cfg(unix)]
+    {
+        if pid <= 0 {
+            return;
+        }
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            let still_running = unsafe { libc::kill(-pid, 0) == 0 };
+            if still_running {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
 }
 
 fn clear_box(container: &gtk::Box) {
@@ -790,14 +968,69 @@ fn read_meta_file(path: &std::path::Path) -> Option<(String, String)> {
     }
 }
 
+fn emit_cancelled(sender: &Sender<Event>, job: &PendingJob, title: String, filepath: String) {
+    let _ = sender.send(Event::Finished {
+        id: job.id,
+        url: job.url.clone(),
+        title,
+        filepath,
+        destination: job.destination.clone(),
+        mode: job.mode.clone(),
+        success: false,
+        cancelled: true,
+        error: String::new(),
+    });
+}
+
+fn register_child(job: &PendingJob, pid: i32) {
+    if let Ok(mut guard) = job.pgid.lock() {
+        *guard = Some(pid);
+    }
+    // The pause/cancel click may have happened between spawning and storing
+    // the process group id; in that case stop the new child right away.
+    if current_stop(job).is_some() {
+        terminate_process_group(pid);
+    }
+}
+
+fn clear_child(job: &PendingJob) {
+    if let Ok(mut guard) = job.pgid.lock() {
+        *guard = None;
+    }
+}
+
 fn spawn_download(job: PendingJob, sender: Sender<Event>) {
     std::thread::spawn(move || {
+        let _ = std::fs::remove_file(&job.request.title_file);
+        let _ = std::fs::remove_file(&job.request.path_file);
+        let _ = std::fs::remove_file(&job.request.meta_file);
+
+        if let Some(reason) = current_stop(&job) {
+            clear_child(&job);
+            match reason {
+                StopReason::Pause => {
+                    let _ = sender.send(Event::Paused { job });
+                }
+                StopReason::Cancel => {
+                    emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                }
+            }
+            return;
+        }
+
         let thumb_path = job_thumb_jpg(job.id);
-        let _ = sender.send(Event::Status {
-            id: job.id,
-            text: "Obteniendo miniatura…".to_string(),
-        });
-        {
+        let mut thumb_sent = false;
+        if thumb_path.is_file() {
+            thumb_sent = true;
+            let _ = sender.send(Event::Thumbnail {
+                id: job.id,
+                path: thumb_path.clone(),
+            });
+        } else {
+            let _ = sender.send(Event::Status {
+                id: job.id,
+                text: "Obteniendo miniatura…".to_string(),
+            });
             let thumb_args = job.request.build_thumbnail_args();
             let mut thumb_cmd = Command::new(ytdlp::resolve_yt_dlp());
             thumb_cmd.args(&thumb_args);
@@ -814,34 +1047,41 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                 thumb_cmd.process_group(0);
             }
             if let Ok(mut child) = thumb_cmd.spawn() {
-                if let Ok(mut guard) = job.pgid.lock() {
-                    *guard = Some(child.id() as i32);
-                }
-                if let Ok(status) = child.wait() {
-                    if status.code().is_none() {
-                        if let Ok(mut guard) = job.pgid.lock() {
-                            *guard = None;
+                register_child(&job, child.id() as i32);
+                let status = child.wait();
+                clear_child(&job);
+                let interrupted = status.as_ref().map(|s| s.code().is_none()).unwrap_or(false);
+                if interrupted {
+                    match current_stop(&job) {
+                        Some(StopReason::Pause) => {
+                            let _ = sender.send(Event::Paused { job });
                         }
-                        let _ = sender.send(Event::Finished {
-                            id: job.id,
-                            url: job.url.clone(),
-                            title: job.url.clone(),
-                            filepath: String::new(),
-                            destination: job.destination.clone(),
-                            mode: job.mode.clone(),
-                            success: false,
-                            error: "Descarga cancelada".to_string(),
-                        });
-                        return;
+                        Some(StopReason::Cancel) => {
+                            emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                        }
+                        None => {
+                            emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                        }
                     }
+                    return;
                 }
-            }
-            if let Ok(mut guard) = job.pgid.lock() {
-                *guard = None;
             }
         }
-        let mut thumb_sent = false;
-        if thumb_path.is_file() {
+
+        if let Some(reason) = current_stop(&job) {
+            clear_child(&job);
+            match reason {
+                StopReason::Pause => {
+                    let _ = sender.send(Event::Paused { job });
+                }
+                StopReason::Cancel => {
+                    emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                }
+            }
+            return;
+        }
+
+        if thumb_path.is_file() && !thumb_sent {
             thumb_sent = true;
             let _ = sender.send(Event::Thumbnail {
                 id: job.id,
@@ -879,15 +1119,14 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                     destination: job.destination,
                     mode: job.mode,
                     success: false,
+                    cancelled: false,
                     error: format!("No se pudo ejecutar yt-dlp: {err}"),
                 });
                 return;
             }
         };
 
-        if let Ok(mut guard) = job.pgid.lock() {
-            *guard = Some(child.id() as i32);
-        }
+        register_child(&job, child.id() as i32);
 
         let stderr_thread = child.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
@@ -966,10 +1205,29 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         }
 
         let status = child.wait();
+        clear_child(&job);
         let err_lines = stderr_thread
             .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
         let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
+
+        if !success {
+            let stop = current_stop(&job);
+            if let Some(reason) = stop {
+                let _ = std::fs::remove_file(&job.request.title_file);
+                let _ = std::fs::remove_file(&job.request.path_file);
+                let _ = std::fs::remove_file(&job.request.meta_file);
+                match reason {
+                    StopReason::Pause => {
+                        let _ = sender.send(Event::Paused { job });
+                    }
+                    StopReason::Cancel => {
+                        emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                    }
+                }
+                return;
+            }
+        }
 
         let title = read_last_line(&job.request.title_file).unwrap_or_default();
         let filepath = read_last_line(&job.request.path_file).unwrap_or_default();
@@ -1016,6 +1274,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
             destination: job.destination,
             mode: job.mode,
             success,
+            cancelled: false,
             error,
         });
     });
@@ -1028,7 +1287,60 @@ struct DownloadRowWidgets {
     status_label: gtk::Label,
     detail_label: gtk::Label,
     progress: gtk::ProgressBar,
+    pause_btn: gtk::Button,
     cancel_btn: gtk::Button,
+}
+
+fn icon_button(icon_name: &str, tooltip: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    let image = gtk::Image::from_icon_name(icon_name);
+    image.set_pixel_size(16);
+    button.set_child(Some(&image));
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("icon-button");
+    button.set_valign(gtk::Align::Center);
+    button
+}
+
+fn set_button_icon(button: &gtk::Button, icon_name: &str) {
+    if let Some(child) = button.child() {
+        if let Ok(image) = child.downcast::<gtk::Image>() {
+            image.set_icon_name(Some(icon_name));
+        }
+    }
+}
+
+fn update_pause_button(job: &JobUi) {
+    match job.phase {
+        JobPhase::Paused => {
+            set_button_icon(&job.pause_btn, "media-playback-start-symbolic");
+            job.pause_btn.set_tooltip_text(Some("Reanudar"));
+            job.pause_btn.set_sensitive(true);
+        }
+        JobPhase::Queued | JobPhase::Running => {
+            set_button_icon(&job.pause_btn, "media-playback-pause-symbolic");
+            job.pause_btn.set_tooltip_text(Some("Pausar"));
+            job.pause_btn.set_sensitive(true);
+        }
+        JobPhase::Done => {
+            set_button_icon(&job.pause_btn, "media-playback-pause-symbolic");
+            job.pause_btn.set_tooltip_text(None);
+            job.pause_btn.set_sensitive(false);
+        }
+    }
+}
+
+fn update_cancel_button(job: &JobUi) {
+    match job.phase {
+        JobPhase::Done => {
+            set_button_icon(&job.cancel_btn, "window-close-symbolic");
+            job.cancel_btn.set_tooltip_text(Some("Quitar de la lista"));
+        }
+        _ => {
+            set_button_icon(&job.cancel_btn, "process-stop-symbolic");
+            job.cancel_btn.set_tooltip_text(Some("Cancelar"));
+        }
+    }
 }
 
 fn build_download_row(url: &str) -> DownloadRowWidgets {
@@ -1061,13 +1373,16 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
     text_box.append(&title_label);
     text_box.append(&status_label);
 
-    let cancel_btn = gtk::Button::with_label("Cancelar");
-    cancel_btn.set_valign(gtk::Align::Center);
-    style_secondary(&cancel_btn);
+    let pause_btn = icon_button("media-playback-pause-symbolic", "Pausar");
+    let cancel_btn = icon_button("process-stop-symbolic", "Cancelar");
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    buttons.set_valign(gtk::Align::Center);
+    buttons.append(&pause_btn);
+    buttons.append(&cancel_btn);
 
     top.append(&thumb_box);
     top.append(&text_box);
-    top.append(&cancel_btn);
+    top.append(&buttons);
 
     let progress = gtk::ProgressBar::new();
     progress.set_show_text(false);
@@ -1090,8 +1405,227 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
         status_label,
         detail_label,
         progress,
+        pause_btn,
         cancel_btn,
     }
+}
+
+fn wire_job_buttons(
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    id: u64,
+    pause_btn: gtk::Button,
+    cancel_btn: gtk::Button,
+) {
+    {
+        let ui_c = ui.clone();
+        let state_c = state.clone();
+        pause_btn.connect_clicked(move |_| {
+            let mut st = state_c.borrow_mut();
+            let phase = match st.jobs.get(&id) {
+                Some(job) => job.phase,
+                None => return,
+            };
+            match phase {
+                JobPhase::Paused => {
+                    let Some(pos) = st.paused.iter().position(|job| job.id == id) else {
+                        return;
+                    };
+                    let job = st.paused.remove(pos);
+                    if let Ok(mut guard) = job.stop.lock() {
+                        *guard = None;
+                    }
+                    if let Some(job_ui) = st.jobs.get_mut(&id) {
+                        job_ui.phase = JobPhase::Queued;
+                        set_job_status(job_ui, "En cola");
+                        job_ui.detail_label.set_text("Reanudando…");
+                        update_pause_button(job_ui);
+                        update_cancel_button(job_ui);
+                    }
+                    st.pending.push_front(job);
+                    save_queue(&st);
+                    drop(st);
+                    pump_queue(&ui_c, &state_c);
+                }
+                JobPhase::Queued => {
+                    let Some(pos) = st.pending.iter().position(|job| job.id == id) else {
+                        return;
+                    };
+                    let Some(job) = st.pending.remove(pos) else {
+                        return;
+                    };
+                    if let Some(job_ui) = st.jobs.get_mut(&id) {
+                        job_ui.phase = JobPhase::Paused;
+                        set_job_status(job_ui, "En pausa");
+                        job_ui.detail_label.set_text("Descarga pausada");
+                        update_pause_button(job_ui);
+                        update_cancel_button(job_ui);
+                    }
+                    st.paused.push(job);
+                    save_queue(&st);
+                }
+                JobPhase::Running => {
+                    let pid = st.jobs.get(&id).and_then(|job_ui| {
+                        job_ui.pgid.lock().ok().and_then(|guard| *guard)
+                    });
+                    if let Some(job) = st.running_jobs.get(&id) {
+                        if let Ok(mut guard) = job.stop.lock() {
+                            *guard = Some(StopReason::Pause);
+                        }
+                    }
+                    if let Some(job_ui) = st.jobs.get_mut(&id) {
+                        set_job_status(job_ui, "Pausando...");
+                        job_ui.detail_label.set_text("Deteniendo la descarga…");
+                        job_ui.pause_btn.set_sensitive(false);
+                    }
+                    if let Some(pid) = pid {
+                        terminate_process_group(pid);
+                    }
+                }
+                JobPhase::Done => {}
+            }
+        });
+    }
+    {
+        let ui_c = ui.clone();
+        let state_c = state.clone();
+        cancel_btn.connect_clicked(move |_| {
+            let mut st = state_c.borrow_mut();
+            let phase = match st.jobs.get(&id) {
+                Some(job) => job.phase,
+                None => return,
+            };
+            match phase {
+                JobPhase::Done => {
+                    if let Some(job_ui) = st.jobs.remove(&id) {
+                        ui_c.dl_list.remove(&job_ui.row);
+                    }
+                    save_queue(&st);
+                    drop(st);
+                    ui_c.update_downloads_placeholder(&state_c);
+                }
+                JobPhase::Queued => {
+                    let Some(pos) = st.pending.iter().position(|job| job.id == id) else {
+                        return;
+                    };
+                    let _ = st.pending.remove(pos);
+                    if let Some(job_ui) = st.jobs.remove(&id) {
+                        ui_c.dl_list.remove(&job_ui.row);
+                    }
+                    save_queue(&st);
+                    drop(st);
+                    ui_c.update_downloads_placeholder(&state_c);
+                }
+                JobPhase::Paused => {
+                    let Some(pos) = st.paused.iter().position(|job| job.id == id) else {
+                        return;
+                    };
+                    st.paused.remove(pos);
+                    if let Some(job_ui) = st.jobs.remove(&id) {
+                        ui_c.dl_list.remove(&job_ui.row);
+                    }
+                    save_queue(&st);
+                    drop(st);
+                    ui_c.update_downloads_placeholder(&state_c);
+                }
+                JobPhase::Running => {
+                    let pid = st.jobs.get(&id).and_then(|job_ui| {
+                        job_ui.pgid.lock().ok().and_then(|guard| *guard)
+                    });
+                    if let Some(job) = st.running_jobs.get(&id) {
+                        if let Ok(mut guard) = job.stop.lock() {
+                            *guard = Some(StopReason::Cancel);
+                        }
+                    }
+                    if let Some(job_ui) = st.jobs.get_mut(&id) {
+                        set_job_status(job_ui, "Cancelando...");
+                        job_ui.detail_label.set_text("Deteniendo la descarga…");
+                        job_ui.cancel_btn.set_sensitive(false);
+                        job_ui.pause_btn.set_sensitive(false);
+                    }
+                    if let Some(pid) = pid {
+                        terminate_process_group(pid);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn register_job(
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    job: PendingJob,
+    paused: bool,
+    title: String,
+    channel: String,
+) {
+    let id = job.id;
+    let url = job.url.clone();
+    let widgets = build_download_row(&url);
+    if !title.trim().is_empty() {
+        widgets.title_label.set_text(&title);
+    }
+    let thumb_path = job_thumb_jpg(id);
+    if thumb_path.is_file() {
+        fill_thumb_box(
+            &widgets.thumb_box,
+            Some(&thumb_path),
+            "video-x-generic-symbolic",
+        );
+    }
+    let status = if paused { "En pausa" } else { "En cola" };
+    let detail = if paused {
+        "Descarga pausada"
+    } else {
+        "Esperando turno…"
+    };
+    widgets.detail_label.set_text(detail);
+    let status_line = if channel.trim().is_empty() {
+        status.to_string()
+    } else {
+        format!("{} · {}", channel.trim(), status)
+    };
+    widgets.status_label.set_text(&status_line);
+    let phase = if paused {
+        JobPhase::Paused
+    } else {
+        JobPhase::Queued
+    };
+    let pause_btn = widgets.pause_btn.clone();
+    let cancel_btn = widgets.cancel_btn.clone();
+    {
+        let mut st = state.borrow_mut();
+        if id > st.next_id {
+            st.next_id = id;
+        }
+        let job_ui = JobUi {
+            row: widgets.row,
+            thumb_box: widgets.thumb_box,
+            title_label: widgets.title_label,
+            status_label: widgets.status_label,
+            detail_label: widgets.detail_label,
+            progress: widgets.progress,
+            pause_btn: pause_btn.clone(),
+            cancel_btn: cancel_btn.clone(),
+            pgid: job.pgid.clone(),
+            channel,
+            status_text: status.to_string(),
+            phase,
+        };
+        update_pause_button(&job_ui);
+        update_cancel_button(&job_ui);
+        ui.dl_list.append(&job_ui.row);
+        st.jobs.insert(id, job_ui);
+        if paused {
+            st.paused.push(job);
+        } else {
+            st.pending.push_back(job);
+        }
+        save_queue(&st);
+    }
+    ui.update_downloads_placeholder(state);
+    wire_job_buttons(ui, state, id, pause_btn, cancel_btn);
 }
 
 fn refresh_history(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -1523,25 +2057,26 @@ fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             if st.running >= max_concurrent {
                 return;
             }
-            match st.pending.pop_front() {
-                Some(job) => {
-                    st.running += 1;
-                    Some(job)
-                }
-                None => None,
+            let Some(job) = st.pending.pop_front() else {
+                return;
+            };
+            st.running += 1;
+            st.running_jobs.insert(job.id, job.clone());
+            if let Ok(mut guard) = job.stop.lock() {
+                *guard = None;
             }
-        };
-        let Some(job) = job else {
-            return;
-        };
-        let id = job.id;
-        {
-            let mut st = state.borrow_mut();
-            if let Some(job_ui) = st.jobs.get_mut(&id) {
+            if let Some(job_ui) = st.jobs.get_mut(&job.id) {
+                job_ui.phase = JobPhase::Running;
                 set_job_status(job_ui, "Iniciando...");
                 job_ui.detail_label.set_text("Ejecutando yt-dlp…");
+                job_ui.pause_btn.set_sensitive(true);
+                job_ui.cancel_btn.set_sensitive(true);
+                update_pause_button(job_ui);
+                update_cancel_button(job_ui);
             }
-        }
+            save_queue(&st);
+            job
+        };
         let sender = state.borrow().sender.clone();
         spawn_download(job, sender);
     }
@@ -1620,6 +2155,26 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 job.detail_label.set_text(&text);
             }
         }
+        Event::Paused { job } => {
+            let id = job.id;
+            let mut st = state.borrow_mut();
+            st.running = st.running.saturating_sub(1);
+            st.running_jobs.remove(&id);
+            if let Some(job_ui) = st.jobs.get_mut(&id) {
+                job_ui.phase = JobPhase::Paused;
+                set_job_status(job_ui, "En pausa");
+                job_ui.detail_label.set_text("Descarga pausada");
+                if let Ok(mut guard) = job_ui.pgid.lock() {
+                    *guard = None;
+                }
+                update_pause_button(job_ui);
+                update_cancel_button(job_ui);
+            }
+            st.paused.push(job);
+            save_queue(&st);
+            drop(st);
+            pump_queue(ui, state);
+        }
         Event::Finished {
             id,
             url,
@@ -1628,10 +2183,11 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
             destination,
             mode,
             success,
+            cancelled,
             error,
         } => {
             let mut st = state.borrow_mut();
-            let cancelled = st.cancelled.remove(&id);
+            st.running_jobs.remove(&id);
             let final_status = if cancelled {
                 "Cancelado"
             } else if success {
@@ -1658,10 +2214,11 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 }
                 set_job_status(job_ui, final_status);
                 job_ui.detail_label.set_text(&final_detail);
-                job_ui
-                    .progress
-                    .set_fraction(if success { 1.0 } else { 0.0 });
-                job_ui.cancel_btn.set_label("Quitar");
+                job_ui.progress.set_fraction(if success { 1.0 } else { 0.0 });
+                job_ui.phase = JobPhase::Done;
+                update_pause_button(job_ui);
+                update_cancel_button(job_ui);
+                job_ui.cancel_btn.set_sensitive(true);
                 if let Ok(mut guard) = job_ui.pgid.lock() {
                     *guard = None;
                 }
@@ -1693,6 +2250,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 Err(err) => eprintln!("No se pudo guardar en el historial: {err}"),
             }
             st.running = st.running.saturating_sub(1);
+            save_queue(&st);
             drop(st);
 
             refresh_history(ui, state);
@@ -2387,8 +2945,9 @@ fn build_ui(app: &gtk::Application) {
         next_id: 0,
         running: 0,
         pending: VecDeque::new(),
+        paused: Vec::new(),
+        running_jobs: HashMap::new(),
         jobs: HashMap::new(),
-        cancelled: HashSet::new(),
         thumbs_pending: HashSet::new(),
         thumbs_failed: HashSet::new(),
         history,
@@ -2650,122 +3209,64 @@ fn build_ui(app: &gtk::Application) {
             let has_node = command_exists("node");
 
             for url in urls {
-                let mut st = state_c.borrow_mut();
-                st.next_id += 1;
-                let id = st.next_id;
-                let tmp = std::env::temp_dir();
-                let title_file = tmp.join(format!("deoiindlp-{id}-title.txt"));
-                let path_file = tmp.join(format!("deoiindlp-{id}-path.txt"));
-                let meta_file = tmp.join(format!("deoiindlp-{id}-meta.txt"));
-                let thumb_file = job_thumb_base(id);
-                let _ = std::fs::remove_file(&title_file);
-                let _ = std::fs::remove_file(&path_file);
-                let _ = std::fs::remove_file(&meta_file);
-                let _ = std::fs::remove_file(job_thumb_jpg(id));
+                let job = {
+                    let mut st = state_c.borrow_mut();
+                    st.next_id += 1;
+                    let id = st.next_id;
+                    let tmp = std::env::temp_dir();
+                    let title_file = tmp.join(format!("deoiindlp-{id}-title.txt"));
+                    let path_file = tmp.join(format!("deoiindlp-{id}-path.txt"));
+                    let meta_file = tmp.join(format!("deoiindlp-{id}-meta.txt"));
+                    let thumb_file = job_thumb_base(id);
+                    let _ = std::fs::remove_file(&title_file);
+                    let _ = std::fs::remove_file(&path_file);
+                    let _ = std::fs::remove_file(&meta_file);
+                    let _ = std::fs::remove_file(job_thumb_jpg(id));
 
-                let request = DownloadRequest {
-                    urls: vec![url.clone()],
-                    destination: dest_path.clone(),
-                    preset,
-                    cookies_file: cookies_file.clone(),
-                    cookies_browser: cookies_browser.clone(),
-                    use_aria2c: settings.use_aria2c,
-                    aria2c_connections: settings.aria2c_connections,
-                    sponsorblock: settings.sponsorblock,
-                    subtitles: settings.subtitles,
-                    thumbnail: settings.thumbnail,
-                    embed_metadata: settings.embed_metadata,
-                    playlist: settings.playlist,
-                    sub_langs: settings.sub_langs.clone(),
-                    format_override: if settings.format_override.is_empty() {
-                        None
-                    } else {
-                        Some(settings.format_override.clone())
-                    },
-                    extra_args: extra_args.clone(),
-                    title_file,
-                    path_file,
-                    meta_file,
-                    thumb_file,
-                    has_node,
+                    let request = DownloadRequest {
+                        urls: vec![url.clone()],
+                        destination: dest_path.clone(),
+                        preset,
+                        cookies_file: cookies_file.clone(),
+                        cookies_browser: cookies_browser.clone(),
+                        use_aria2c: settings.use_aria2c,
+                        aria2c_connections: settings.aria2c_connections,
+                        sponsorblock: settings.sponsorblock,
+                        subtitles: settings.subtitles,
+                        thumbnail: settings.thumbnail,
+                        embed_metadata: settings.embed_metadata,
+                        playlist: settings.playlist,
+                        sub_langs: settings.sub_langs.clone(),
+                        format_override: if settings.format_override.is_empty() {
+                            None
+                        } else {
+                            Some(settings.format_override.clone())
+                        },
+                        extra_args: extra_args.clone(),
+                        title_file,
+                        path_file,
+                        meta_file,
+                        thumb_file,
+                        has_node,
+                    };
+                    PendingJob {
+                        id,
+                        url,
+                        request,
+                        pgid: Arc::new(Mutex::new(None)),
+                        stop: Arc::new(Mutex::new(None)),
+                        mode: preset.label().to_string(),
+                        destination: settings.destination.clone(),
+                    }
                 };
-                let pgid = Arc::new(Mutex::new(None));
-                let widgets = build_download_row(&url);
-                ui_c.dl_list.append(&widgets.row);
-                st.jobs.insert(
-                    id,
-                    JobUi {
-                        row: widgets.row,
-                        thumb_box: widgets.thumb_box,
-                        title_label: widgets.title_label,
-                        status_label: widgets.status_label,
-                        detail_label: widgets.detail_label,
-                        progress: widgets.progress,
-                        cancel_btn: widgets.cancel_btn.clone(),
-                        pgid: pgid.clone(),
-                        channel: String::new(),
-                        status_text: "En cola".to_string(),
-                    },
+                register_job(
+                    &ui_c,
+                    &state_c,
+                    job,
+                    false,
+                    String::new(),
+                    String::new(),
                 );
-                st.pending.push_back(PendingJob {
-                    id,
-                    url,
-                    request,
-                    pgid,
-                    mode: preset.label().to_string(),
-                    destination: settings.destination.clone(),
-                });
-                drop(st);
-                ui_c.update_downloads_placeholder(&state_c);
-
-                let cancel_btn = widgets.cancel_btn;
-                let ui_btn = ui_c.clone();
-                let state_btn = state_c.clone();
-                cancel_btn.connect_clicked(move |btn| {
-                    let is_done = btn
-                        .label()
-                        .map(|label| label.as_str() == "Quitar")
-                        .unwrap_or(false);
-                    if is_done {
-                        let mut st = state_btn.borrow_mut();
-                        if let Some(job) = st.jobs.remove(&id) {
-                            ui_btn.dl_list.remove(&job.row);
-                        }
-                        drop(st);
-                        ui_btn.update_downloads_placeholder(&state_btn);
-                        return;
-                    }
-
-                    let mut st = state_btn.borrow_mut();
-                    if st.pending.iter().any(|p| p.id == id) {
-                        st.pending.retain(|p| p.id != id);
-                        if let Some(job) = st.jobs.remove(&id) {
-                            ui_btn.dl_list.remove(&job.row);
-                        }
-                        drop(st);
-                        ui_btn.update_downloads_placeholder(&state_btn);
-                        return;
-                    }
-
-                    let pid = st
-                        .jobs
-                        .get(&id)
-                        .and_then(|job| job.pgid.lock().ok().and_then(|g| *g));
-                    if let Some(pid) = pid {
-                        st.cancelled.insert(id);
-                        if let Some(job) = st.jobs.get_mut(&id) {
-                            set_job_status(job, "Cancelando...");
-                        }
-                        #[cfg(unix)]
-                        unsafe {
-                            libc::kill(-pid, libc::SIGTERM);
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            let _ = pid;
-                        }
-                    }
-                });
             }
             pump_queue(&ui_c, &state_c);
             ui_c.add_window.close();
@@ -2786,6 +3287,42 @@ fn build_ui(app: &gtk::Application) {
                 }
             }
             gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    // Restore unfinished downloads from the previous session.
+    {
+        let persisted = load_queue();
+        {
+            let mut st = state.borrow_mut();
+            if persisted.next_id > st.next_id {
+                st.next_id = persisted.next_id;
+            }
+        }
+        for job in persisted.jobs {
+            let paused = job.paused;
+            let title = job.title.clone();
+            let channel = job.channel.clone();
+            let pending = PendingJob::from_persisted(job);
+            register_job(&ui, &state, pending, paused, title, channel);
+        }
+        pump_queue(&ui, &state);
+    }
+
+    // Save the queue and stop child processes when the window closes.
+    {
+        let state_c = state.clone();
+        window.connect_close_request(move |_| {
+            let st = state_c.borrow();
+            save_queue(&st);
+            for job in st.running_jobs.values() {
+                if let Ok(guard) = job.pgid.lock() {
+                    if let Some(pid) = *guard {
+                        terminate_process_group(pid);
+                    }
+                }
+            }
+            gtk::glib::Propagation::Proceed
         });
     }
 

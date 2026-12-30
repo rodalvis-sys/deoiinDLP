@@ -36,7 +36,8 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
   - Desde un archivo `cookies.txt` en formato Netscape.
   - Extraídas directamente desde Firefox, Brave, Chrome, Chromium, Edge, Opera, Vivaldi o Whale, con perfil opcional.
 - **aria2c incluido**: descarga segmentada con conexiones configurables.
-- **Progreso en tiempo real**: porcentaje, tamaño descargado, velocidad, tiempo restante, estado de posprocesado y cancelación.
+- **Progreso en tiempo real**: porcentaje, tamaño descargado, velocidad, tiempo restante, estado de posprocesado, pausa, reanudación y cancelación con botones de icono.
+- **Cola persistente**: las descargas en curso, en cola o pausadas se guardan en `~/.local/state/deoiindlp/queue.json`; al cerrar la aplicación o reiniciar el equipo se retoman automáticamente, continuando los archivos parciales con `yt-dlp --continue`.
 - **Historial en SQLite**: estado, formato, fecha, ruta y miniatura de cada descarga; permite reproducir el archivo, abrir la carpeta, reintentar (solo si falló o se canceló), borrar entradas o limpiar todo. Los archivos que ya no existen aparecen tachados.
 - **Opciones de `yt-dlp`**: SponsorBlock, listas de reproducción y un campo de argumentos adicionales para cualquier opción no expuesta en la interfaz.
 - **Configuración persistente** en `~/.config/deoiindlp/settings.json`.

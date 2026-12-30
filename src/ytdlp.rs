@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,7 +28,7 @@ pub fn browser_key(index: u32) -> Option<&'static str> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Preset {
     BestMp4,
     Video1080,
@@ -412,7 +413,7 @@ pub fn expanded_aria2c_path_env() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub urls: Vec<String>,
     pub destination: PathBuf,
@@ -447,6 +448,7 @@ impl DownloadRequest {
             "%(title)s [%(id)s].%(ext)s".to_string(),
             "--newline".to_string(),
             "--no-force-overwrites".to_string(),
+            "--continue".to_string(),
             "--progress-delta".to_string(),
             "0.5".to_string(),
             "--progress-template".to_string(),
