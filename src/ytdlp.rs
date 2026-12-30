@@ -168,6 +168,84 @@ pub fn parse_progress(line: &str) -> Option<ProgressUpdate> {
     })
 }
 
+fn parse_size_token(token: &str) -> Option<f64> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    for (unit, factor) in [
+        ("TiB", 1024f64.powi(4)),
+        ("GiB", 1024f64.powi(3)),
+        ("MiB", 1024f64.powi(2)),
+        ("KiB", 1024f64),
+        ("B", 1.0),
+    ] {
+        if let Some(number) = token.strip_suffix(unit) {
+            return number.trim().parse::<f64>().ok().map(|value| value * factor);
+        }
+    }
+    None
+}
+
+fn parse_eta_token(token: &str) -> Option<f64> {
+    let mut total = 0.0;
+    let mut number = String::new();
+    let mut any_unit = false;
+    for ch in token.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            number.push(ch);
+        } else {
+            let value: f64 = number.parse().ok()?;
+            number.clear();
+            let factor = match ch {
+                'h' => 3600.0,
+                'm' => 60.0,
+                's' => 1.0,
+                _ => return None,
+            };
+            total += value * factor;
+            any_unit = true;
+        }
+    }
+    if any_unit && number.is_empty() {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+pub fn parse_aria2c_progress(line: &str) -> Option<ProgressUpdate> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("[#") {
+        return None;
+    }
+    let close = trimmed.rfind(']')?;
+    let inner = &trimmed[1..close];
+    let mut tokens = inner.split_whitespace();
+    let _gid = tokens.next()?;
+    let ratio = tokens.next()?;
+    let (left, right) = ratio.split_once('/')?;
+    let downloaded = parse_size_token(left);
+    let total_part = right.split('(').next().unwrap_or(right);
+    let total = parse_size_token(total_part).filter(|value| *value > 0.0);
+    let mut speed = None;
+    let mut eta = None;
+    for token in tokens {
+        if let Some(value) = token.strip_prefix("DL:") {
+            speed = parse_size_token(value);
+        } else if let Some(value) = token.strip_prefix("ETA:") {
+            eta = parse_eta_token(value);
+        }
+    }
+    Some(ProgressUpdate {
+        status: "downloading".to_string(),
+        downloaded,
+        total,
+        speed,
+        eta,
+    })
+}
+
 pub fn human_bytes(bytes: f64) -> String {
     if !bytes.is_finite() || bytes < 0.0 {
         return "0 B".to_string();
@@ -630,6 +708,33 @@ mod tests {
     #[test]
     fn ignores_other_lines() {
         assert!(parse_progress("[download] something").is_none());
+    }
+
+    #[test]
+    fn parses_aria2c_progress_line() {
+        let line = "[#3b8557 144KiB/770KiB(18%) CN:1 DL:34KiB ETA:18s]";
+        let p = parse_aria2c_progress(line).unwrap();
+        assert_eq!(p.status, "downloading");
+        assert_eq!(p.downloaded, Some(144.0 * 1024.0));
+        assert_eq!(p.total, Some(770.0 * 1024.0));
+        assert!((p.speed.unwrap() - 34.0 * 1024.0).abs() < 0.01);
+        assert_eq!(p.eta, Some(18.0));
+    }
+
+    #[test]
+    fn parses_aria2c_unknown_total_and_eta_minutes() {
+        let unknown = "[#3b8557 0B/0B CN:1 DL:0B]";
+        let p = parse_aria2c_progress(unknown).unwrap();
+        assert_eq!(p.downloaded, Some(0.0));
+        assert_eq!(p.total, None);
+        assert_eq!(p.eta, None);
+
+        let with_eta = "[#3b8557 1MiB/4MiB(25%) CN:4 DL:512KiB ETA:1m23s]";
+        let p = parse_aria2c_progress(with_eta).unwrap();
+        assert_eq!(p.downloaded, Some(1024.0 * 1024.0));
+        assert_eq!(p.total, Some(4096.0 * 1024.0));
+        assert_eq!(p.eta, Some(83.0));
+        assert!(parse_aria2c_progress("[download] something").is_none());
     }
 
     #[test]

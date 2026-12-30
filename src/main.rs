@@ -16,7 +16,7 @@ use std::time::Duration;
 use ytdlp::{
     BROWSER_LABELS, DownloadRequest, FormatReport, Preset, ProgressUpdate, analyze_formats,
     browser_key, command_exists, expanded_aria2c_path_env, format_eta, human_bytes,
-    parse_progress, resolve_aria2c, split_extra_args, yt_dlp_version,
+    parse_aria2c_progress, parse_progress, resolve_aria2c, split_extra_args, yt_dlp_version,
 };
 
 const APP_TITLE: &str = "deoiinDLP";
@@ -548,25 +548,8 @@ fn set_job_status(job: &mut JobUi, status: &str) {
     job.status_label.set_text(&compose_status(job));
 }
 
-fn friendly_status(line: &str) -> String {
+fn friendly_status(line: &str, is_audio: bool) -> String {
     let trimmed = line.trim();
-    if trimmed.contains("Destination:") {
-        let rest = trimmed.split("Destination:").nth(1).unwrap_or("").trim();
-        let name = rest.rsplit('/').next().unwrap_or(rest);
-        if let Some(idx) = name.rfind(".f") {
-            let after = &name[idx + 2..];
-            let code = after.split('.').next().unwrap_or("");
-            let ext = name.rsplit('.').next().unwrap_or("");
-            if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) && !ext.is_empty() {
-                let kind = match ext.to_lowercase().as_str() {
-                    "m4a" | "mp3" | "opus" | "flac" | "ogg" => "audio",
-                    _ => "video",
-                };
-                return format!("Descargando {} (f{}, {})", kind, code, ext.to_uppercase());
-            }
-        }
-        return "Descargando video...".to_string();
-    }
     if trimmed.starts_with("[Merger]") {
         return "Uniendo video y audio...".to_string();
     }
@@ -587,6 +570,34 @@ fn friendly_status(line: &str) -> String {
     }
     if trimmed.starts_with("ERROR") {
         return "yt-dlp reportó un error...".to_string();
+    }
+    if trimmed.starts_with("[download]") && trimmed.contains("has already been downloaded") {
+        return "El archivo ya existe; procesando…".to_string();
+    }
+    if trimmed.starts_with("[download] Destination:") {
+        let rest = trimmed
+            .split("Destination:")
+            .nth(1)
+            .unwrap_or("")
+            .trim();
+        let name = rest.rsplit('/').next().unwrap_or(rest);
+        if let Some(idx) = name.rfind(".f") {
+            let after = &name[idx + 2..];
+            let code = after.split('.').next().unwrap_or("");
+            let ext = name.rsplit('.').next().unwrap_or("");
+            if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) && !ext.is_empty() {
+                let kind = match ext.to_lowercase().as_str() {
+                    "m4a" | "mp3" | "opus" | "flac" | "ogg" => "audio",
+                    _ => "video",
+                };
+                return format!("Descargando {} (f{}, {})", kind, code, ext.to_uppercase());
+            }
+        }
+        return if is_audio {
+            "Descargando audio...".to_string()
+        } else {
+            "Descargando video...".to_string()
+        };
     }
     if trimmed.chars().count() > 90 {
         let short: String = trimmed.chars().take(90).collect();
@@ -701,7 +712,9 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                         });
                     }
                 }
-                if let Some(update) = parse_progress(&line) {
+                if let Some(update) =
+                    parse_progress(&line).or_else(|| parse_aria2c_progress(&line))
+                {
                     let _ = sender.send(Event::Progress {
                         id: job.id,
                         update,
@@ -718,6 +731,8 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                     continue;
                 }
                 if trimmed.starts_with("[download] Destination:")
+                    || (trimmed.starts_with("[download]")
+                        && trimmed.contains("has already been downloaded"))
                     || trimmed.starts_with("[Merger]")
                     || trimmed.starts_with("[ExtractAudio]")
                     || trimmed.starts_with("[Embed")
@@ -727,7 +742,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                 {
                     let _ = sender.send(Event::Status {
                         id: job.id,
-                        text: friendly_status(trimmed),
+                        text: friendly_status(trimmed, job.request.preset.is_audio()),
                     });
                 }
             }
@@ -884,6 +899,65 @@ fn refresh_history(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn open_path_in_file_manager(window: &gtk::ApplicationWindow, filepath: &str, destination: &str) {
+    let existing = if !filepath.trim().is_empty() {
+        let path = PathBuf::from(filepath.trim());
+        if path.exists() {
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let folder = existing
+        .as_ref()
+        .and_then(|path| path.parent().map(|p| p.to_path_buf()))
+        .or_else(|| {
+            let dest = destination.trim();
+            if dest.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(dest))
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if let Some(file_path) = existing {
+        let file = gtk::gio::File::for_path(&file_path);
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        let window_c = window.clone();
+        let folder_c = folder.clone();
+        launcher.open_containing_folder(
+            Some(window),
+            None::<&gtk::gio::Cancellable>,
+            move |result| {
+                if let Err(err) = result {
+                    eprintln!("No se pudo abrir la carpeta con el lanzador: {err}");
+                    spawn_xdg_open(&window_c, &folder_c);
+                }
+            },
+        );
+    } else {
+        spawn_xdg_open(window, &folder);
+    }
+}
+
+fn spawn_xdg_open(window: &gtk::ApplicationWindow, folder: &std::path::Path) {
+    match Command::new("xdg-open").arg(folder).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => show_error(
+            window,
+            "No se pudo abrir la carpeta",
+            &format!("{}: {err}", folder.display()),
+        ),
+    }
+}
+
 fn build_history_row(
     ui: &Rc<Ui>,
     state: &Rc<RefCell<AppState>>,
@@ -902,15 +976,25 @@ fn build_history_row(
     let left = gtk::Box::new(gtk::Orientation::Vertical, 2);
     left.set_hexpand(true);
 
+    let missing_file = !entry.filepath.trim().is_empty()
+        && !std::path::Path::new(entry.filepath.trim()).exists();
     let title_text = if entry.title.trim().is_empty() {
         entry.url.as_str()
     } else {
         entry.title.as_str()
     };
     let title = gtk::Label::new(None);
-    title.set_markup(&format!("<b>{}</b>", escape_markup(title_text)));
+    let title_markup = if missing_file {
+        format!("<s><b>{}</b></s>", escape_markup(title_text))
+    } else {
+        format!("<b>{}</b>", escape_markup(title_text))
+    };
+    title.set_markup(&title_markup);
     title.set_xalign(0.0);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    if missing_file {
+        title.set_tooltip_text(Some("El archivo ya no está en la carpeta"));
+    }
     left.append(&title);
 
     let url_label = gtk::Label::new(Some(&entry.url));
@@ -953,31 +1037,28 @@ fn build_history_row(
     open_btn.set_tooltip_text(Some("Abrir la carpeta donde se guardó"));
     style_secondary(&open_btn);
     {
-        let dir = if !entry.filepath.trim().is_empty() {
-            PathBuf::from(&entry.filepath)
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from(&entry.destination))
-        } else if !entry.destination.trim().is_empty() {
-            PathBuf::from(&entry.destination)
-        } else {
-            PathBuf::from(".")
-        };
+        let window = ui.window.clone();
+        let filepath = entry.filepath.clone();
+        let destination = entry.destination.clone();
         open_btn.connect_clicked(move |_| {
-            let _ = Command::new("xdg-open").arg(&dir).spawn();
+            open_path_in_file_manager(&window, &filepath, &destination);
         });
     }
 
-    let retry_btn = gtk::Button::with_label("Reintentar");
-    style_secondary(&retry_btn);
-    {
+    let completed = entry.status.trim().eq_ignore_ascii_case("Completado");
+    let retry_btn = if completed {
+        None
+    } else {
+        let btn = gtk::Button::with_label("Reintentar");
+        style_secondary(&btn);
         let ui_c = ui.clone();
         let url = entry.url.clone();
-        retry_btn.connect_clicked(move |_| {
+        btn.connect_clicked(move |_| {
             ui_c.set_url(&url);
             ui_c.show_page("download");
         });
-    }
+        Some(btn)
+    };
 
     let delete_btn = gtk::Button::with_label("Borrar");
     style_secondary(&delete_btn);
@@ -995,7 +1076,9 @@ fn build_history_row(
     }
 
     buttons.append(&open_btn);
-    buttons.append(&retry_btn);
+    if let Some(retry_btn) = &retry_btn {
+        buttons.append(retry_btn);
+    }
     buttons.append(&delete_btn);
     outer.append(&left);
     outer.append(&buttons);
@@ -1097,16 +1180,18 @@ fn update_progress(
     progress: &gtk::ProgressBar,
     detail_label: &gtk::Label,
     update: &ProgressUpdate,
-) -> Option<&'static str> {
+) -> Option<String> {
     if update.status == "finished" {
         progress.set_fraction(1.0);
         detail_label.set_text("Preparando el archivo final…");
-        return Some("Procesando...");
+        return Some("Procesando...".to_string());
     }
     let mut parts: Vec<String> = Vec::new();
+    let mut percent: Option<f64> = None;
     let fraction = match (update.downloaded, update.total) {
         (Some(downloaded), Some(total)) if total > 0.0 => {
             let frac = (downloaded / total).clamp(0.0, 1.0);
+            percent = Some(frac * 100.0);
             parts.push(format!("{:.0} %", frac * 100.0));
             parts.push(format!("{} / {}", human_bytes(downloaded), human_bytes(total)));
             frac
@@ -1118,14 +1203,17 @@ fn update_progress(
         _ => 0.0,
     };
     progress.set_fraction(fraction);
-    if let Some(speed) = update.speed {
+    if let Some(speed) = update.speed.filter(|value| *value > 0.0) {
         parts.push(format!("{}/s", human_bytes(speed)));
     }
     if let Some(eta) = update.eta {
         parts.push(format!("ETA {}", format_eta(eta)));
     }
     detail_label.set_text(&parts.join(" · "));
-    Some("Descargando")
+    Some(match percent {
+        Some(value) => format!("Descargando {:.0} %", value),
+        None => "Descargando".to_string(),
+    })
 }
 
 fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -1176,13 +1264,22 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 if let Some(status) =
                     update_progress(&job.progress, &job.detail_label, &update)
                 {
-                    set_job_status(job, status);
+                    set_job_status(job, &status);
                 }
             }
         }
         Event::Status { id, text } => {
             let mut st = state.borrow_mut();
             if let Some(job) = st.jobs.get_mut(&id) {
+                if text.starts_with("Uniendo")
+                    || text.starts_with("Extrayendo")
+                    || text.starts_with("Incrustando")
+                    || text.starts_with("Añadiendo")
+                    || text.starts_with("Finalizando")
+                    || text.starts_with("El archivo ya existe")
+                {
+                    job.progress.set_fraction(1.0);
+                }
                 set_job_status(job, &text);
                 job.detail_label.set_text(&text);
             }
