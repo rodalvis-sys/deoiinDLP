@@ -4,6 +4,20 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 
 ![Icono de deoiinDLP](assets/icon.png)
 
+## Capturas
+
+### Descargar
+
+![Pestaña Descargar](docs/screenshots/descargar.png)
+
+### Historial
+
+![Pestaña Historial](docs/screenshots/historial.png)
+
+### Galletas
+
+![Pestaña Galletas](docs/screenshots/galletas.png)
+
 ## Funciones
 
 - **Video o audio**: mejor calidad en MP4, 1080p, 720p, 480p, 360p, MP3 192/320 kbps, M4A, Opus y FLAC.
