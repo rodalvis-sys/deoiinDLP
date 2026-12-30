@@ -1,0 +1,86 @@
+# deoiinDLP
+
+Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en Rust. Usa `yt-dlp` como motor (más de 1750 extractores), `aria2c` para descargas segmentadas y `ffmpeg` para unir y procesar los archivos.
+
+![Icono de deoiinDLP](assets/icon.png)
+
+## Funciones
+
+- **Video o audio**: mejor calidad en MP4, 1080p, 720p, 480p, 360p, MP3 192/320 kbps, M4A, Opus y FLAC.
+- **Varios enlaces a la vez**: uno por línea, con cola y descargas simultáneas configurables (2 por defecto).
+- **Formato específico**: campo para indicar un ID de formato de `yt-dlp` (por ejemplo `137+140`).
+- **Ver formatos disponibles**: analiza el enlace y muestra una tabla con IDs, resolución, códecs y tamaños.
+- **Metadatos y subtítulos por defecto**:
+  - Incrusta título, autor, descripción y fecha en el archivo.
+  - Incrusta la miniatura del video.
+  - Descarga e incrusta subtítulos en español e inglés (manuales y automáticos) si existen. Los idiomas se pueden cambiar.
+- **Galletas (cookies)**:
+  - Desde un archivo `cookies.txt` en formato Netscape.
+  - Extraídas directamente desde Firefox, Brave, Chrome, Chromium, Edge, Opera, Vivaldi o Whale, con perfil opcional.
+- **aria2c incluido**: descarga segmentada con conexiones configurables.
+- **Progreso en tiempo real**: porcentaje, tamaño descargado, velocidad, tiempo restante, estado de posprocesado y cancelación.
+- **Historial en SQLite**: estado, formato, fecha y ruta de cada descarga; permite abrir la carpeta, reintentar, borrar entradas o limpiar todo.
+- **Opciones de `yt-dlp`**: SponsorBlock, listas de reproducción y un campo de argumentos adicionales para cualquier opción no expuesta en la interfaz.
+- **Configuración persistente** en `~/.config/deoiindlp/settings.json`.
+
+## Requisitos
+
+- `yt-dlp` en el `PATH`, `~/.local/bin` o `/usr/bin`.
+- `ffmpeg`.
+- `node` (recomendado) para resolver los retos JavaScript de YouTube.
+- GTK 4.10 o superior y SQLite 3.
+- Opcional: `aria2c` (la AppImage y el .deb ya lo incluyen).
+
+## Instalación
+
+### Paquete .deb (Ubuntu/Debian y derivados)
+
+```bash
+sudo apt install ./deoiindlp_0.1.0_amd64.deb
+```
+
+Luego abre **deoiinDLP** desde el menú de aplicaciones o ejecuta `deoiindlp`.
+
+### AppImage
+
+```bash
+chmod +x deoiinDLP-0.1.0-x86_64.AppImage
+./deoiinDLP-0.1.0-x86_64.AppImage
+```
+
+La AppImage usa las bibliotecas de GTK4 y SQLite del sistema e incluye su propio `aria2c`.
+
+### Desde el código fuente
+
+```bash
+cargo build --release
+./target/release/deoiindlp
+```
+
+## Compilar los paquetes
+
+```bash
+./packaging/build-deb.sh
+./packaging/build-appimage.sh
+```
+
+Los artefactos se guardan en `dist/`. El script de la AppImage descarga `appimagetool` automáticamente si no lo encuentra.
+
+## Uso
+
+1. Pega uno o varios enlaces en la pestaña **Descargar**.
+2. Elige la carpeta de destino y el formato (video o audio).
+3. Opcionalmente, en **Opciones avanzadas** ajusta subtítulos, miniatura, metadatos, SponsorBlock, aria2c, descargas simultáneas o argumentos de `yt-dlp`.
+4. Si el sitio pide iniciar sesión, configura las cookies en la pestaña **Galletas**.
+5. Pulsa **Descargar**.
+
+El historial y la configuración se guardan en:
+
+- `~/.local/share/deoiindlp/history.db`
+- `~/.config/deoiindlp/settings.json`
+
+## Notas
+
+- deoiinDLP no reimplementa `yt-dlp`: lo invoca como proceso externo, por lo que hereda todos sus sitios y opciones compatibles.
+- Si la extracción de cookies del navegador falla, cierra el navegador e inténtalo de nuevo, o usa un archivo `cookies.txt`.
+- Si un subtítulo no está disponible o el sitio limita su descarga, la descarga del video continúa y se incrustan los subtítulos que sí se hayan obtenido.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=deoiinDLP
+Comment=Descargador de video y audio con yt-dlp, aria2c y cookies
+Exec=deoiindlp
+Icon=deoiindlp
+Terminal=false
+Categories=AudioVideo;Network;Utility;
+Keywords=video;audio;yt-dlp;downloader;descargar;youtube;
+StartupWMClass=io.github.rodalvis_sys.DeoiinDLP
