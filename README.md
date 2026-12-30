@@ -10,6 +10,10 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 
 ![Pestaña Descargar](docs/screenshots/descargar.png)
 
+### Añadir descarga
+
+![Ventana Añadir descarga](docs/screenshots/anadir.png)
+
 ### Historial
 
 ![Pestaña Historial](docs/screenshots/historial.png)

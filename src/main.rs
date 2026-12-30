@@ -1894,7 +1894,7 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     let window = gtk::Window::builder()
         .title("Añadir descarga")
         .default_width(860)
-        .default_height(720)
+        .default_height(560)
         .build();
     window.set_hide_on_close(true);
 
@@ -1923,11 +1923,10 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     url_view.set_left_margin(10);
     url_view.set_right_margin(10);
     url_view.set_hexpand(true);
-    url_view.set_vexpand(true);
     let url_scroll = gtk::ScrolledWindow::new();
     url_scroll.add_css_class("entry-field");
     url_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    url_scroll.set_size_request(-1, 46);
+    url_scroll.set_size_request(-1, 110);
     url_scroll.set_hexpand(true);
     url_scroll.set_child(Some(&url_view));
 
@@ -2072,7 +2071,12 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     actions.append(&download_btn);
     page.append(&actions);
 
-    window.set_child(Some(&page));
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_hexpand(true);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&page));
+    window.set_child(Some(&scroll));
 
     ui_builder.url_view = Some(url_view);
     ui_builder.dest_entry = Some(dest_entry);
