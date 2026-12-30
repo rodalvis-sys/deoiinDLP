@@ -553,6 +553,41 @@ impl DownloadRequest {
         args.extend(self.urls.iter().cloned());
         args
     }
+
+    pub fn build_thumbnail_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--skip-download".to_string(),
+            "--write-thumbnail".to_string(),
+            "--convert-thumbnails".to_string(),
+            "jpg".to_string(),
+            "-o".to_string(),
+            format!(
+                "thumbnail:{}.%(ext)s",
+                self.thumb_file.to_string_lossy()
+            ),
+        ];
+        if !self.playlist {
+            args.push("--no-playlist".to_string());
+        }
+        if let Some(file) = &self.cookies_file {
+            args.push("--cookies".to_string());
+            args.push(file.to_string_lossy().to_string());
+        }
+        if let Some(browser) = &self.cookies_browser {
+            args.push("--cookies-from-browser".to_string());
+            args.push(browser.clone());
+        }
+        if self.has_node {
+            args.extend([
+                "--js-runtimes".to_string(),
+                "node".to_string(),
+                "--remote-components".to_string(),
+                "ejs:github".to_string(),
+            ]);
+        }
+        args.extend(self.urls.iter().cloned());
+        args
+    }
 }
 
 pub fn yt_dlp_version() -> Option<String> {
@@ -801,6 +836,18 @@ mod tests {
             .iter()
             .any(|arg| arg == "thumbnail:/tmp/th.%(ext)s"));
         assert_eq!(args.last(), Some(&"https://youtu.be/test".to_string()));
+
+        let thumb_args = req.build_thumbnail_args();
+        assert!(thumb_args.contains(&"--skip-download".to_string()));
+        assert!(thumb_args.contains(&"--write-thumbnail".to_string()));
+        assert!(thumb_args
+            .iter()
+            .any(|arg| arg == "thumbnail:/tmp/th.%(ext)s"));
+        assert!(!thumb_args.iter().any(|arg| arg == "--embed-thumbnail"));
+        assert_eq!(
+            thumb_args.last(),
+            Some(&"https://youtu.be/test".to_string())
+        );
     }
 
     #[test]

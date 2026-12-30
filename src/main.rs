@@ -419,6 +419,8 @@ struct Ui {
     cookies_entry: gtk::Entry,
     browser_dd: gtk::DropDown,
     profile_entry: gtk::Entry,
+    add_download_btn: gtk::Button,
+    add_window: gtk::Window,
     dl_list: gtk::ListBox,
     dl_empty: gtk::Label,
     hist_list: gtk::ListBox,
@@ -790,6 +792,67 @@ fn read_meta_file(path: &std::path::Path) -> Option<(String, String)> {
 
 fn spawn_download(job: PendingJob, sender: Sender<Event>) {
     std::thread::spawn(move || {
+        let thumb_path = job_thumb_jpg(job.id);
+        let _ = sender.send(Event::Status {
+            id: job.id,
+            text: "Obteniendo miniatura…".to_string(),
+        });
+        {
+            let thumb_args = job.request.build_thumbnail_args();
+            let mut thumb_cmd = Command::new(ytdlp::resolve_yt_dlp());
+            thumb_cmd.args(&thumb_args);
+            if let Some(path_env) = expanded_aria2c_path_env() {
+                thumb_cmd.env("PATH", path_env);
+            }
+            thumb_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                thumb_cmd.process_group(0);
+            }
+            if let Ok(mut child) = thumb_cmd.spawn() {
+                if let Ok(mut guard) = job.pgid.lock() {
+                    *guard = Some(child.id() as i32);
+                }
+                if let Ok(status) = child.wait() {
+                    if status.code().is_none() {
+                        if let Ok(mut guard) = job.pgid.lock() {
+                            *guard = None;
+                        }
+                        let _ = sender.send(Event::Finished {
+                            id: job.id,
+                            url: job.url.clone(),
+                            title: job.url.clone(),
+                            filepath: String::new(),
+                            destination: job.destination.clone(),
+                            mode: job.mode.clone(),
+                            success: false,
+                            error: "Descarga cancelada".to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+            if let Ok(mut guard) = job.pgid.lock() {
+                *guard = None;
+            }
+        }
+        let mut thumb_sent = false;
+        if thumb_path.is_file() {
+            thumb_sent = true;
+            let _ = sender.send(Event::Thumbnail {
+                id: job.id,
+                path: thumb_path.clone(),
+            });
+        }
+        let _ = sender.send(Event::Status {
+            id: job.id,
+            text: "Iniciando descarga…".to_string(),
+        });
+
         let args = job.request.build_args();
         let mut cmd = Command::new(ytdlp::resolve_yt_dlp());
         cmd.args(&args);
@@ -845,8 +908,6 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         });
 
         let mut meta_sent = false;
-        let mut thumb_sent = false;
-        let thumb_path = job_thumb_jpg(job.id);
         if let Some(stdout) = child.stdout.take() {
             use std::io::BufRead;
             let reader = std::io::BufReader::new(stdout);
@@ -1327,7 +1388,7 @@ fn build_history_row(
 fn show_formats_window(ui: &Rc<Ui>, url: &str, report: &FormatReport) {
     let win = gtk::Window::builder()
         .title("Formatos disponibles")
-        .transient_for(&ui.window)
+        .transient_for(&ui.add_window)
         .default_width(940)
         .default_height(620)
         .build();
@@ -1643,7 +1704,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
             match result {
                 Ok(report) => show_formats_window(ui, &url, &report),
                 Err(err) => show_error(
-                    &ui.window,
+                    &ui.add_window,
                     "No se pudieron obtener los formatos",
                     &err,
                 ),
@@ -1683,6 +1744,9 @@ struct UiBuilder {
     hist_refresh_btn: Option<gtk::Button>,
     hist_clear_btn: Option<gtk::Button>,
     hist_empty_btn: Option<gtk::Button>,
+    add_download_btn: Option<gtk::Button>,
+    add_cancel_btn: Option<gtk::Button>,
+    add_window: Option<gtk::Window>,
     cookies_entry: Option<gtk::Entry>,
     cookie_choose_btn: Option<gtk::Button>,
     cookie_clear_btn: Option<gtk::Button>,
@@ -1790,8 +1854,59 @@ fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     page.set_margin_start(28);
     page.set_margin_end(28);
 
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let title = page_title("Descargar");
-    title.set_margin_bottom(14);
+    title.set_hexpand(true);
+    let add_download_btn = gtk::Button::with_label("Añadir descarga");
+    add_download_btn.add_css_class("primary");
+    add_download_btn.set_valign(gtk::Align::Center);
+    add_download_btn.set_size_request(-1, 42);
+    header.append(&title);
+    header.append(&add_download_btn);
+    page.append(&header);
+
+    let dl_title = section_title("Descargas de esta sesión");
+    dl_title.set_margin_top(18);
+    dl_title.set_margin_bottom(10);
+    page.append(&dl_title);
+
+    let dl_list = gtk::ListBox::new();
+    dl_list.set_selection_mode(gtk::SelectionMode::None);
+    dl_list.set_hexpand(true);
+    page.append(&dl_list);
+
+    let dl_empty = gtk::Label::new(Some(
+        "Aún no hay descargas en esta sesión. Pulsa «Añadir descarga» para empezar.",
+    ));
+    dl_empty.set_xalign(0.0);
+    dl_empty.add_css_class("muted");
+    dl_empty.set_margin_start(4);
+    dl_empty.set_margin_top(8);
+    page.append(&dl_empty);
+
+    ui_builder.add_download_btn = Some(add_download_btn);
+    ui_builder.dl_list = Some(dl_list);
+    ui_builder.dl_empty = Some(dl_empty);
+    page
+}
+
+fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
+    let window = gtk::Window::builder()
+        .title("Añadir descarga")
+        .default_width(860)
+        .default_height(720)
+        .build();
+    window.set_hide_on_close(true);
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.add_css_class("app-root");
+    page.set_margin_top(22);
+    page.set_margin_bottom(22);
+    page.set_margin_start(22);
+    page.set_margin_end(22);
+
+    let title = page_title("Añadir descarga");
+    title.set_margin_bottom(12);
     page.append(&title);
 
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -1818,11 +1933,10 @@ fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
 
     let download_btn = gtk::Button::with_label("Descargar");
     download_btn.add_css_class("primary");
-    download_btn.set_size_request(-1, 46);
+    download_btn.set_size_request(150, 44);
     download_btn.set_valign(gtk::Align::Center);
 
     url_row.append(&url_scroll);
-    url_row.append(&download_btn);
     card.append(&url_row);
 
     card.append(&field_label("Carpeta de destino"));
@@ -1948,20 +2062,17 @@ fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
 
     page.append(&card);
 
-    let dl_title = section_title("Descargas de esta sesión");
-    dl_title.set_margin_top(18);
-    dl_title.set_margin_bottom(10);
-    page.append(&dl_title);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    actions.set_margin_top(12);
+    let cancel_btn = gtk::Button::with_label("Cancelar");
+    style_secondary(&cancel_btn);
+    cancel_btn.set_size_request(-1, 44);
+    actions.append(&cancel_btn);
+    actions.append(&download_btn);
+    page.append(&actions);
 
-    let dl_list = gtk::ListBox::new();
-    dl_list.set_selection_mode(gtk::SelectionMode::None);
-    page.append(&dl_list);
-
-    let dl_empty = gtk::Label::new(Some("Aún no hay descargas en esta sesión."));
-    dl_empty.set_xalign(0.0);
-    dl_empty.add_css_class("muted");
-    dl_empty.set_margin_start(4);
-    page.append(&dl_empty);
+    window.set_child(Some(&page));
 
     ui_builder.url_view = Some(url_view);
     ui_builder.dest_entry = Some(dest_entry);
@@ -1981,10 +2092,10 @@ fn build_download_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     ui_builder.format_btn = Some(format_btn);
     ui_builder.download_btn = Some(download_btn);
     ui_builder.clear_btn = Some(clear_btn);
-    ui_builder.dl_list = Some(dl_list);
-    ui_builder.dl_empty = Some(dl_empty);
+    ui_builder.add_cancel_btn = Some(cancel_btn);
+    ui_builder.add_window = Some(window.clone());
 
-    page
+    window
 }
 
 fn build_history_page(ui_builder: &mut UiBuilder) -> gtk::Box {
@@ -2174,6 +2285,7 @@ fn build_ui(app: &gtk::Application) {
     let download_page = build_download_page(&mut builder);
     let history_page = build_history_page(&mut builder);
     let cookies_page = build_cookies_page(&mut builder);
+    build_add_download_window(&mut builder);
 
     let download_scroll = wrap_scrolled(&download_page);
     let cookies_scroll = wrap_scrolled(&cookies_page);
@@ -2228,6 +2340,8 @@ fn build_ui(app: &gtk::Application) {
         cookies_entry: builder.cookies_entry.take().unwrap(),
         browser_dd: builder.browser_dd.take().unwrap(),
         profile_entry: builder.profile_entry.take().unwrap(),
+        add_download_btn: builder.add_download_btn.take().unwrap(),
+        add_window: builder.add_window.take().unwrap(),
         dl_list: builder.dl_list.take().unwrap(),
         dl_empty: builder.dl_empty.take().unwrap(),
         hist_list: builder.hist_list.take().unwrap(),
@@ -2235,6 +2349,8 @@ fn build_ui(app: &gtk::Application) {
         hist_search: builder.hist_search.take().unwrap(),
         format_btn: builder.format_btn.take().unwrap(),
     });
+
+    ui.add_window.set_transient_for(Some(&ui.window));
 
     // Apply loaded settings to widgets.
     let settings = Settings::load();
@@ -2296,6 +2412,18 @@ fn build_ui(app: &gtk::Application) {
         builder.hist_empty_btn.take().unwrap().connect_clicked(move |_| {
             ui_c.show_page("download");
         });
+        let add_window = ui.add_window.clone();
+        ui.add_download_btn.connect_clicked(move |_| {
+            add_window.present();
+        });
+        let add_window = ui.add_window.clone();
+        builder
+            .add_cancel_btn
+            .take()
+            .unwrap()
+            .connect_clicked(move |_| {
+                add_window.close();
+            });
         ui.show_page("download");
     }
 
@@ -2446,7 +2574,7 @@ fn build_ui(app: &gtk::Application) {
             let urls = ui_c.urls();
             let Some(url) = urls.first().cloned() else {
                 show_error(
-                    &ui_c.window,
+                    &ui_c.add_window,
                     "Falta el enlace",
                     "Escribe al menos una URL antes de analizar los formatos.",
                 );
@@ -2481,7 +2609,7 @@ fn build_ui(app: &gtk::Application) {
             let urls = ui_c.urls();
             if urls.is_empty() {
                 show_error(
-                    &ui_c.window,
+                    &ui_c.add_window,
                     "Falta el enlace",
                     "Escribe al menos una URL para descargar.",
                 );
@@ -2490,7 +2618,7 @@ fn build_ui(app: &gtk::Application) {
             let settings = collect_settings(&ui_c);
             if settings.destination.is_empty() {
                 show_error(
-                    &ui_c.window,
+                    &ui_c.add_window,
                     "Falta la carpeta de destino",
                     "Elige una carpeta donde guardar las descargas.",
                 );
@@ -2499,7 +2627,7 @@ fn build_ui(app: &gtk::Application) {
             let dest_path = PathBuf::from(&settings.destination);
             if let Err(err) = std::fs::create_dir_all(&dest_path) {
                 show_error(
-                    &ui_c.window,
+                    &ui_c.add_window,
                     "No se pudo crear la carpeta de destino",
                     &format!("{}: {err}", dest_path.display()),
                 );
@@ -2636,6 +2764,8 @@ fn build_ui(app: &gtk::Application) {
                 });
             }
             pump_queue(&ui_c, &state_c);
+            ui_c.add_window.close();
+            ui_c.url_view.buffer().set_text("");
         });
     }
 

@@ -26,7 +26,7 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 - **Ver formatos disponibles**: analiza el enlace y muestra una tabla con IDs, resolución, códecs y tamaños.
 - **Metadatos y subtítulos por defecto**:
   - Incrusta título, autor, descripción y fecha en el archivo.
-  - Descarga la miniatura para mostrarla en las descargas y el historial, y la incrusta en el archivo.
+  - Obtiene la miniatura antes de empezar la descarga para mostrarla en las descargas y el historial, y la incrusta en el archivo.
   - Descarga e incrusta subtítulos en español e inglés (manuales y automáticos) si existen. Los idiomas se pueden cambiar.
 - **Galletas (cookies)**:
   - Desde un archivo `cookies.txt` en formato Netscape.
@@ -82,11 +82,11 @@ Los artefactos se guardan en `dist/`. El script de la AppImage descarga `appimag
 
 ## Uso
 
-1. Pega uno o varios enlaces en la pestaña **Descargar**.
-2. Elige la carpeta de destino y el formato (video o audio).
+1. En la pestaña **Descargar**, pulsa **Añadir descarga**.
+2. Pega uno o varios enlaces, elige la carpeta de destino y el formato (video o audio).
 3. Opcionalmente, en **Opciones avanzadas** ajusta subtítulos, miniatura, metadatos, SponsorBlock, aria2c, descargas simultáneas o argumentos de `yt-dlp`.
 4. Si el sitio pide iniciar sesión, configura las cookies en la pestaña **Galletas**.
-5. Pulsa **Descargar**.
+5. Pulsa **Descargar** en la ventana de añadir descarga. La ventana se cierra y la descarga aparece en la lista de la pestaña **Descargar**.
 
 El historial y la configuración se guardan en:
 
