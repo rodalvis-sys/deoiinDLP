@@ -2,7 +2,7 @@
 
 Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en Rust. Usa `yt-dlp` como motor (más de 1750 extractores), `aria2c` para descargas segmentadas y `ffmpeg` para unir y procesar los archivos.
 
-![Icono de deoiinDLP](assets/icon.png)
+![Icono de deoiinDLP](assets/icon-presentacion.png)
 
 ## Capturas
 
