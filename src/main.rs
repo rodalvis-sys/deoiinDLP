@@ -233,6 +233,16 @@ progressbar progress {
     background-color: #201a2a;
     border-radius: 16px;
 }
+.playlist-header {
+    background-color: #2a2138;
+    border: 1px solid #3d344a;
+    border-radius: 12px;
+}
+.playlist-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: #f4effa;
+}
 .download-title {
     font-size: 15px;
     font-weight: bold;
@@ -364,6 +374,8 @@ struct PendingJob {
     stop: Arc<Mutex<Option<StopReason>>>,
     mode: String,
     destination: String,
+    group_id: u64,
+    group_title: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,6 +391,10 @@ struct PersistedJob {
     destination: String,
     #[serde(default)]
     paused: bool,
+    #[serde(default)]
+    group_id: u64,
+    #[serde(default)]
+    group_title: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -399,8 +415,18 @@ impl PendingJob {
             stop: Arc::new(Mutex::new(None)),
             mode: job.mode,
             destination: job.destination,
+            group_id: job.group_id,
+            group_title: job.group_title,
         }
     }
+}
+
+struct PlaylistGroup {
+    row: gtk::ListBoxRow,
+    toggle_btn: gtk::Button,
+    summary_label: gtk::Label,
+    child_ids: Vec<u64>,
+    collapsed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,15 +450,18 @@ struct JobUi {
     channel: String,
     status_text: String,
     phase: JobPhase,
+    group_id: u64,
 }
 
 struct AppState {
     next_id: u64,
+    next_group_id: u64,
     running: usize,
     pending: VecDeque<PendingJob>,
     paused: Vec<PendingJob>,
     running_jobs: HashMap<u64, PendingJob>,
     jobs: HashMap<u64, JobUi>,
+    groups: HashMap<u64, PlaylistGroup>,
     thumbs_pending: HashSet<i64>,
     thumbs_failed: HashSet<i64>,
     pending_expansions: usize,
@@ -527,6 +556,8 @@ struct Ui {
     add_download_btn: gtk::Button,
     add_submit_btn: gtk::Button,
     add_window: gtk::Window,
+    settings_btn: gtk::Button,
+    settings_window: gtk::Window,
     dl_list: gtk::ListBox,
     dl_empty: gtk::Label,
     hist_list: gtk::ListBox,
@@ -661,6 +692,8 @@ fn save_queue(state: &AppState) {
             mode: job.mode.clone(),
             destination: job.destination.clone(),
             paused,
+            group_id: job.group_id,
+            group_title: job.group_title.clone(),
         });
     };
     let mut running: Vec<&PendingJob> = state.running_jobs.values().collect();
@@ -892,6 +925,68 @@ fn collect_settings(ui: &Ui) -> Settings {
         extra_args: ui.extra_entry.text().to_string(),
         max_concurrent: ui.concurrent_spin.value_as_int().clamp(1, 10) as u32,
     }
+}
+
+fn apply_settings_to_job_request(request: &mut DownloadRequest, settings: &Settings) {
+    request.use_aria2c = settings.use_aria2c;
+    request.aria2c_connections = settings.aria2c_connections;
+    request.sponsorblock = settings.sponsorblock;
+    request.subtitles = settings.subtitles;
+    request.thumbnail = settings.thumbnail;
+    request.embed_metadata = settings.embed_metadata;
+    request.localized_metadata = settings.localized_metadata;
+    request.sub_langs = settings.sub_langs.clone();
+    request.format_override = if settings.format_override.is_empty() {
+        None
+    } else {
+        Some(settings.format_override.clone())
+    };
+    request.extra_args = split_extra_args(&settings.extra_args);
+    request.has_node = command_exists("node");
+}
+
+fn apply_ui_settings(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let settings = collect_settings(ui);
+    settings.save();
+    {
+        let mut st = state.borrow_mut();
+        let AppState {
+            pending,
+            paused,
+            settings: st_settings,
+            ..
+        } = &mut *st;
+        *st_settings = settings.clone();
+        for job in pending.iter_mut() {
+            apply_settings_to_job_request(&mut job.request, &settings);
+        }
+        for job in paused.iter_mut() {
+            apply_settings_to_job_request(&mut job.request, &settings);
+        }
+    }
+    pump_queue(ui, state);
+}
+
+fn wire_live_toggle(
+    check: &gtk::CheckButton,
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+) {
+    let ui_c = ui.clone();
+    let state_c = state.clone();
+    check.connect_toggled(move |_| apply_ui_settings(&ui_c, &state_c));
+}
+
+fn wire_live_entry(entry: &gtk::Entry, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let ui_c = ui.clone();
+    let state_c = state.clone();
+    entry.connect_changed(move |_| apply_ui_settings(&ui_c, &state_c));
+}
+
+fn wire_live_spin(spin: &gtk::SpinButton, ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    let ui_c = ui.clone();
+    let state_c = state.clone();
+    spin.connect_value_changed(move |_| apply_ui_settings(&ui_c, &state_c));
 }
 
 fn compose_status(job: &JobUi) -> String {
@@ -1654,9 +1749,7 @@ fn wire_job_buttons(
             };
             match phase {
                 JobPhase::Done => {
-                    if let Some(job_ui) = st.jobs.remove(&id) {
-                        ui_c.dl_list.remove(&job_ui.row);
-                    }
+                    remove_job_from_ui(&ui_c, &mut st, id);
                     save_queue(&st);
                     drop(st);
                     ui_c.update_downloads_placeholder(&state_c);
@@ -1666,9 +1759,7 @@ fn wire_job_buttons(
                         return;
                     };
                     let _ = st.pending.remove(pos);
-                    if let Some(job_ui) = st.jobs.remove(&id) {
-                        ui_c.dl_list.remove(&job_ui.row);
-                    }
+                    remove_job_from_ui(&ui_c, &mut st, id);
                     save_queue(&st);
                     drop(st);
                     ui_c.update_downloads_placeholder(&state_c);
@@ -1678,9 +1769,7 @@ fn wire_job_buttons(
                         return;
                     };
                     st.paused.remove(pos);
-                    if let Some(job_ui) = st.jobs.remove(&id) {
-                        ui_c.dl_list.remove(&job_ui.row);
-                    }
+                    remove_job_from_ui(&ui_c, &mut st, id);
                     save_queue(&st);
                     drop(st);
                     ui_c.update_downloads_placeholder(&state_c);
@@ -1743,6 +1832,121 @@ fn new_pending_job(
         stop: Arc::new(Mutex::new(None)),
         mode: preset.label().to_string(),
         destination,
+        group_id: 0,
+        group_title: String::new(),
+    }
+}
+
+fn format_group_count(count: usize) -> String {
+    if count == 1 {
+        "1 elemento".to_string()
+    } else {
+        format!("{count} elementos")
+    }
+}
+
+struct PlaylistHeaderWidgets {
+    row: gtk::ListBoxRow,
+    toggle_btn: gtk::Button,
+    summary_label: gtk::Label,
+}
+
+fn build_playlist_header_row(title: &str) -> PlaylistHeaderWidgets {
+    let row = gtk::ListBoxRow::new();
+    row.set_activatable(false);
+    row.add_css_class("playlist-header");
+    row.set_margin_bottom(8);
+
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    inner.set_margin_top(10);
+    inner.set_margin_bottom(10);
+    inner.set_margin_start(14);
+    inner.set_margin_end(14);
+
+    let toggle_btn = icon_button("pan-down-symbolic", "Contraer lista");
+    let title_label = gtk::Label::new(Some(title));
+    title_label.set_xalign(0.0);
+    title_label.set_hexpand(true);
+    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_label.add_css_class("playlist-title");
+    let summary_label = gtk::Label::new(Some("Lista de reproducción"));
+    summary_label.add_css_class("detail-label");
+
+    inner.append(&toggle_btn);
+    inner.append(&title_label);
+    inner.append(&summary_label);
+    row.set_child(Some(&inner));
+
+    PlaylistHeaderWidgets {
+        row,
+        toggle_btn,
+        summary_label,
+    }
+}
+
+fn wire_group_toggle(
+    state: &Rc<RefCell<AppState>>,
+    group_id: u64,
+    toggle_btn: &gtk::Button,
+) {
+    let state_c = state.clone();
+    toggle_btn.connect_clicked(move |_| {
+        let mut st = state_c.borrow_mut();
+        let Some(group) = st.groups.get_mut(&group_id) else {
+            return;
+        };
+        let collapsed = !group.collapsed;
+        group.collapsed = collapsed;
+        set_button_icon(
+            &group.toggle_btn,
+            if collapsed {
+                "pan-end-symbolic"
+            } else {
+                "pan-down-symbolic"
+            },
+        );
+        group.toggle_btn.set_tooltip_text(Some(if collapsed {
+            "Expandir lista"
+        } else {
+            "Contraer lista"
+        }));
+        let children = group.child_ids.clone();
+        for child_id in children {
+            if let Some(job_ui) = st.jobs.get(&child_id) {
+                job_ui.row.set_visible(!collapsed);
+            }
+        }
+    });
+}
+
+fn update_group_summary(group: &mut PlaylistGroup) {
+    group
+        .summary_label
+        .set_text(&format_group_count(group.child_ids.len()));
+}
+
+fn remove_job_from_ui(ui: &Rc<Ui>, st: &mut AppState, id: u64) {
+    let Some(job_ui) = st.jobs.remove(&id) else {
+        return;
+    };
+    ui.dl_list.remove(&job_ui.row);
+    let group_id = job_ui.group_id;
+    if group_id == 0 {
+        return;
+    }
+    let mut remove_group = false;
+    if let Some(group) = st.groups.get_mut(&group_id) {
+        group.child_ids.retain(|child_id| *child_id != id);
+        if group.child_ids.is_empty() {
+            remove_group = true;
+        } else {
+            update_group_summary(group);
+        }
+    }
+    if remove_group {
+        if let Some(group) = st.groups.remove(&group_id) {
+            ui.dl_list.remove(&group.row);
+        }
     }
 }
 
@@ -1756,7 +1960,12 @@ fn register_job(
 ) {
     let id = job.id;
     let url = job.url.clone();
+    let group_id = job.group_id;
+    let group_title = job.group_title.clone();
     let widgets = build_download_row(&url);
+    if group_id != 0 {
+        widgets.row.set_margin_start(20);
+    }
     if !title.trim().is_empty() {
         widgets.title_label.set_text(&title);
     }
@@ -1788,10 +1997,30 @@ fn register_job(
     };
     let pause_btn = widgets.pause_btn.clone();
     let cancel_btn = widgets.cancel_btn.clone();
+    let mut toggle_to_wire: Option<(u64, gtk::Button)> = None;
     {
         let mut st = state.borrow_mut();
         if id > st.next_id {
             st.next_id = id;
+        }
+        if group_id > st.next_group_id {
+            st.next_group_id = group_id;
+        }
+        if group_id != 0 && !st.groups.contains_key(&group_id) {
+            let header = build_playlist_header_row(&group_title);
+            ui.dl_list.append(&header.row);
+            let toggle_btn = header.toggle_btn.clone();
+            st.groups.insert(
+                group_id,
+                PlaylistGroup {
+                    row: header.row,
+                    toggle_btn: header.toggle_btn,
+                    summary_label: header.summary_label,
+                    child_ids: Vec::new(),
+                    collapsed: false,
+                },
+            );
+            toggle_to_wire = Some((group_id, toggle_btn));
         }
         let job_ui = JobUi {
             row: widgets.row,
@@ -1806,17 +2035,35 @@ fn register_job(
             channel,
             status_text: status.to_string(),
             phase,
+            group_id,
         };
         update_pause_button(&job_ui);
         update_cancel_button(&job_ui);
         ui.dl_list.append(&job_ui.row);
         st.jobs.insert(id, job_ui);
+        if group_id != 0 {
+            let collapsed = if let Some(group) = st.groups.get_mut(&group_id) {
+                group.child_ids.push(id);
+                update_group_summary(group);
+                group.collapsed
+            } else {
+                false
+            };
+            if collapsed {
+                if let Some(job_ui) = st.jobs.get(&id) {
+                    job_ui.row.set_visible(false);
+                }
+            }
+        }
         if paused {
             st.paused.push(job);
         } else {
             st.pending.push_back(job);
         }
         save_queue(&st);
+    }
+    if let Some((group_id, toggle_btn)) = toggle_to_wire {
+        wire_group_toggle(state, group_id, &toggle_btn);
     }
     ui.update_downloads_placeholder(state);
     wire_job_buttons(ui, state, id, pause_btn, cancel_btn);
@@ -2479,6 +2726,12 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                         error = Some(format!("No se pudo crear la carpeta de la lista: {err}"));
                     } else {
                         let destination = folder.to_string_lossy().to_string();
+                        let group_title = ytdlp::sanitize_folder_name(&expansion.title);
+                        let group_id = {
+                            let mut st = state.borrow_mut();
+                            st.next_group_id += 1;
+                            st.next_group_id
+                        };
                         let template = DownloadRequest {
                             urls: Vec::new(),
                             destination: folder,
@@ -2507,13 +2760,15 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                             has_node,
                         };
                         for entry in expansion.entries {
-                            let job = new_pending_job(
+                            let mut job = new_pending_job(
                                 state,
                                 entry.url,
                                 &template,
                                 preset,
                                 destination.clone(),
                             );
+                            job.group_id = group_id;
+                            job.group_title = group_title.clone();
                             register_job(
                                 ui,
                                 state,
@@ -2568,17 +2823,25 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                     return;
                 }
                 let destination = folder.to_string_lossy().to_string();
+                let group_title = ytdlp::sanitize_folder_name(&expansion.title);
+                let group_id = {
+                    let mut st = state.borrow_mut();
+                    st.next_group_id += 1;
+                    st.next_group_id
+                };
                 let mut request_template = template.request.clone();
                 request_template.destination = folder;
                 request_template.playlist = false;
                 for entry in expansion.entries {
-                    let job = new_pending_job(
+                    let mut job = new_pending_job(
                         state,
                         entry.url,
                         &request_template,
                         template.request.preset,
                         destination.clone(),
                     );
+                    job.group_id = group_id;
+                    job.group_title = group_title.clone();
                     register_job(ui, state, job, paused, entry.title, entry.channel);
                 }
                 pump_queue(ui, state);
@@ -2626,6 +2889,9 @@ struct UiBuilder {
     add_download_btn: Option<gtk::Button>,
     add_cancel_btn: Option<gtk::Button>,
     add_window: Option<gtk::Window>,
+    settings_btn: Option<gtk::Button>,
+    settings_close_btn: Option<gtk::Button>,
+    settings_window: Option<gtk::Window>,
     cookies_entry: Option<gtk::Entry>,
     cookie_choose_btn: Option<gtk::Button>,
     cookie_clear_btn: Option<gtk::Button>,
@@ -3152,25 +3418,77 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     format_row.append(&clear_btn);
     card.append(&format_row);
 
-    let expander_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    expander_box.add_css_class("expander-card");
-    expander_box.set_margin_top(4);
-    let expander = gtk::Expander::new(None);
-    let expander_label = gtk::Label::new(Some(
-        "Opciones avanzadas: ID de formato, metadatos, subtítulos, aria2c, cookies",
-    ));
-    expander_label.set_xalign(0.0);
-    expander_label.add_css_class("expander-title");
-    expander.set_label_widget(Some(&expander_label));
-    expander.set_expanded(false);
+    let options_note = muted_label(
+        "Las opciones avanzadas (subtítulos, metadatos, aria2c, descargas simultáneas, etc.) se ajustan en Configuración, con la tuerquita de la barra superior.",
+    );
+    options_note.set_margin_top(4);
+    card.append(&options_note);
+
+    page.append(&card);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    actions.set_margin_top(12);
+    let cancel_btn = gtk::Button::with_label("Cancelar");
+    style_secondary(&cancel_btn);
+    cancel_btn.set_size_request(-1, 44);
+    actions.append(&cancel_btn);
+    actions.append(&download_btn);
+    page.append(&actions);
+
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_hexpand(true);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&page));
+    window.set_child(Some(&scroll));
+
+    ui_builder.url_view = Some(url_view);
+    ui_builder.dest_entry = Some(dest_entry);
+    ui_builder.choose_dest_btn = Some(choose_btn);
+    ui_builder.preset_dd = Some(preset_dd);
+    ui_builder.format_btn = Some(format_btn);
+    ui_builder.download_btn = Some(download_btn);
+    ui_builder.clear_btn = Some(clear_btn);
+    ui_builder.add_cancel_btn = Some(cancel_btn);
+    ui_builder.add_window = Some(window.clone());
+
+    window
+}
+
+fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
+    let window = gtk::Window::builder()
+        .title("Configuración")
+        .default_width(820)
+        .default_height(700)
+        .build();
+    window.set_hide_on_close(true);
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.add_css_class("app-root");
+    page.set_margin_top(22);
+    page.set_margin_bottom(22);
+    page.set_margin_start(22);
+    page.set_margin_end(22);
+
+    let title = page_title("Configuración");
+    title.set_margin_bottom(8);
+    page.append(&title);
+
+    let intro = muted_label(
+        "Los cambios se guardan automáticamente y se aplican a las descargas actuales. Las descargas simultáneas empiezan a usarse de inmediato; las descargas ya iniciadas conservan sus opciones hasta terminar y los trabajos en cola o pausados toman la nueva configuración.",
+    );
+    intro.set_margin_bottom(14);
+    page.append(&intro);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("card");
+    card.append(&section_title("Opciones de descarga"));
 
     let opt_grid = gtk::Grid::new();
     opt_grid.set_column_spacing(12);
-    opt_grid.set_row_spacing(8);
-    opt_grid.set_margin_top(10);
-    opt_grid.set_margin_bottom(12);
-    opt_grid.set_margin_start(6);
-    opt_grid.set_margin_end(6);
+    opt_grid.set_row_spacing(10);
+    opt_grid.set_margin_top(6);
 
     let subs_check = gtk::CheckButton::with_label("Incrustar subtítulos si el video los tiene");
     let thumb_check = gtk::CheckButton::with_label("Incrustar miniatura del video");
@@ -3208,7 +3526,7 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
         .build();
     format_entry.add_css_class("entry-field");
     format_entry.set_tooltip_text(Some(
-        "Si lo escribes, tiene prioridad sobre el formato elegido arriba.",
+        "Si lo escribes, tiene prioridad sobre el formato elegido en cada descarga.",
     ));
 
     let aria2_check = gtk::CheckButton::with_label("Usar aria2c para descargar más rápido");
@@ -3249,20 +3567,16 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     opt_grid.attach(&extra_label, 0, 10, 1, 1);
     opt_grid.attach(&extra_entry, 1, 10, 2, 1);
 
-    expander.set_child(Some(&opt_grid));
-    expander_box.append(&expander);
-    card.append(&expander_box);
-
+    card.append(&opt_grid);
     page.append(&card);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
     actions.set_margin_top(12);
-    let cancel_btn = gtk::Button::with_label("Cancelar");
-    style_secondary(&cancel_btn);
-    cancel_btn.set_size_request(-1, 44);
-    actions.append(&cancel_btn);
-    actions.append(&download_btn);
+    let close_btn = gtk::Button::with_label("Cerrar");
+    close_btn.add_css_class("primary");
+    close_btn.set_size_request(120, 44);
+    actions.append(&close_btn);
     page.append(&actions);
 
     let scroll = gtk::ScrolledWindow::new();
@@ -3272,10 +3586,6 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     scroll.set_child(Some(&page));
     window.set_child(Some(&scroll));
 
-    ui_builder.url_view = Some(url_view);
-    ui_builder.dest_entry = Some(dest_entry);
-    ui_builder.choose_dest_btn = Some(choose_btn);
-    ui_builder.preset_dd = Some(preset_dd);
     ui_builder.format_entry = Some(format_entry);
     ui_builder.subs_check = Some(subs_check);
     ui_builder.thumb_check = Some(thumb_check);
@@ -3288,11 +3598,8 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.conn_spin = Some(conn_spin);
     ui_builder.concurrent_spin = Some(concurrent_spin);
     ui_builder.extra_entry = Some(extra_entry);
-    ui_builder.format_btn = Some(format_btn);
-    ui_builder.download_btn = Some(download_btn);
-    ui_builder.clear_btn = Some(clear_btn);
-    ui_builder.add_cancel_btn = Some(cancel_btn);
-    ui_builder.add_window = Some(window.clone());
+    ui_builder.settings_close_btn = Some(close_btn);
+    ui_builder.settings_window = Some(window.clone());
 
     window
 }
@@ -3485,6 +3792,7 @@ fn build_ui(app: &gtk::Application) {
     let history_page = build_history_page(&mut builder);
     let cookies_page = build_cookies_page(&mut builder);
     build_add_download_window(&mut builder);
+    build_settings_window(&mut builder);
 
     let download_scroll = wrap_scrolled(&download_page);
     let cookies_scroll = wrap_scrolled(&cookies_page);
@@ -3504,6 +3812,10 @@ fn build_ui(app: &gtk::Application) {
 
     let header = gtk::HeaderBar::new();
     header.set_show_title_buttons(true);
+    let settings_btn = icon_button("preferences-system-symbolic", "Configuración");
+    settings_btn.set_valign(gtk::Align::Center);
+    header.pack_end(&settings_btn);
+    builder.settings_btn = Some(settings_btn);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -3543,6 +3855,8 @@ fn build_ui(app: &gtk::Application) {
         add_download_btn: builder.add_download_btn.take().unwrap(),
         add_submit_btn: builder.download_btn.take().unwrap(),
         add_window: builder.add_window.take().unwrap(),
+        settings_btn: builder.settings_btn.take().unwrap(),
+        settings_window: builder.settings_window.take().unwrap(),
         dl_list: builder.dl_list.take().unwrap(),
         dl_empty: builder.dl_empty.take().unwrap(),
         hist_list: builder.hist_list.take().unwrap(),
@@ -3557,6 +3871,23 @@ fn build_ui(app: &gtk::Application) {
     });
 
     ui.add_window.set_transient_for(Some(&ui.window));
+    ui.settings_window.set_transient_for(Some(&ui.window));
+    {
+        let settings_window = ui.settings_window.clone();
+        ui.settings_btn.connect_clicked(move |_| {
+            settings_window.present();
+        });
+    }
+    {
+        let settings_window = ui.settings_window.clone();
+        builder
+            .settings_close_btn
+            .take()
+            .unwrap()
+            .connect_clicked(move |_| {
+                settings_window.close();
+            });
+    }
     refresh_requirements(&ui);
     {
         let ui_c = ui.clone();
@@ -3595,11 +3926,13 @@ fn build_ui(app: &gtk::Application) {
     let (sender, receiver) = mpsc::channel();
     let state = Rc::new(RefCell::new(AppState {
         next_id: 0,
+        next_group_id: 0,
         running: 0,
         pending: VecDeque::new(),
         paused: Vec::new(),
         running_jobs: HashMap::new(),
         jobs: HashMap::new(),
+        groups: HashMap::new(),
         thumbs_pending: HashSet::new(),
         thumbs_failed: HashSet::new(),
         pending_expansions: 0,
@@ -3607,6 +3940,30 @@ fn build_ui(app: &gtk::Application) {
         settings,
         sender,
     }));
+
+    // Apply settings changes to the current queue while the app is running.
+    {
+        let checks = [
+            &ui.subs_check,
+            &ui.thumb_check,
+            &ui.meta_check,
+            &ui.localized_check,
+            &ui.sponsor_check,
+            &ui.playlist_check,
+            &ui.aria2_check,
+        ];
+        for check in checks {
+            wire_live_toggle(check, &ui, &state);
+        }
+        let entries = [&ui.sublangs_entry, &ui.format_entry, &ui.extra_entry];
+        for entry in entries {
+            wire_live_entry(entry, &ui, &state);
+        }
+        let spins = [&ui.conn_spin, &ui.concurrent_spin];
+        for spin in spins {
+            wire_live_spin(spin, &ui, &state);
+        }
+    }
 
     // Sidebar navigation.
     {
