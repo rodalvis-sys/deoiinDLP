@@ -160,6 +160,18 @@ impl Preset {
         )
     }
 
+    pub fn expected_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::BestMp4 | Self::Video1080 | Self::Video720 | Self::Video480 | Self::Video360 => {
+                &["mp4", "mkv", "webm"]
+            }
+            Self::Mp3_192 | Self::Mp3_320 => &["mp3"],
+            Self::M4a => &["m4a"],
+            Self::Opus => &["opus", "ogg"],
+            Self::Flac => &["flac"],
+        }
+    }
+
     pub fn args(self) -> Vec<String> {
         let list: &[&str] = match self {
             Self::BestMp4 => &[
@@ -688,20 +700,16 @@ pub fn yt_dlp_origin() -> YtDlpOrigin {
     YtDlpOrigin::Unknown
 }
 
+fn module_probe_script(modules: &str) -> String {
+    format!(
+        "import importlib.util, json\nmods = {modules}\nout = {{}}\nfor m in mods:\n    try:\n        out[m] = importlib.util.find_spec(m) is not None\n    except Exception:\n        out[m] = False\nprint(json.dumps(out))\n"
+    )
+}
+
 pub fn yt_dlp_module_status() -> Option<HashMap<&'static str, bool>> {
     let interpreter = yt_dlp_interpreter()?;
     let modules = format!("{PYTHON_MODULES:?}");
-    let script = format!(
-        "import importlib.util, json\n\
-         mods = {modules}\n\
-         out = {{}}\n\
-         for m in mods:\n\
-             try:\n\
-                 out[m] = importlib.util.find_spec(m) is not None\n\
-             except Exception:\n\
-                 out[m] = False\n\
-         print(json.dumps(out))\n"
-    );
+    let script = module_probe_script(&modules);
     let output = Command::new(interpreter)
         .arg("-c")
         .arg(script)
@@ -1655,6 +1663,22 @@ mod tests {
     #[test]
     fn rejects_missing_or_empty_media_files() {
         assert!(!media_file_is_valid(Path::new("/tmp/deoiindlp-does-not-exist")));
+    }
+
+    #[test]
+    fn builds_valid_python_module_probe_script() {
+        let script = module_probe_script("[\"mutagen\"]");
+        assert!(script.contains("\nmods = [\"mutagen\"]\n"));
+        assert!(script.contains("\nout = {}"));
+        assert!(script.contains("\nfor m in mods:\n"));
+        assert!(!script.contains("jsonmods"));
+    }
+
+    #[test]
+    fn maps_preset_expected_extensions() {
+        assert_eq!(Preset::Opus.expected_extensions(), &["opus", "ogg"]);
+        assert_eq!(Preset::Mp3_192.expected_extensions(), &["mp3"]);
+        assert!(Preset::BestMp4.expected_extensions().contains(&"mp4"));
     }
 
     #[test]

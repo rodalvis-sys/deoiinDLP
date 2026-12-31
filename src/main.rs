@@ -1207,6 +1207,95 @@ fn localized_info_path(request: &DownloadRequest) -> PathBuf {
     request.title_file.with_extension("info.json")
 }
 
+fn title_from_existing_path(path: &std::path::Path, video_id: Option<&str>) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    if let Some(id) = video_id {
+        if let Some(title) = stem.strip_suffix(&format!(" [{id}]")) {
+            if !title.trim().is_empty() {
+                return Some(title.to_string());
+            }
+        }
+    }
+    (!stem.trim().is_empty()).then_some(stem)
+}
+
+fn find_youtube_existing_file(
+    destination: &str,
+    video_id: &str,
+    preset: Preset,
+) -> Option<PathBuf> {
+    let entries: Vec<PathBuf> = std::fs::read_dir(destination)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    for ext in preset.expected_extensions() {
+        let suffix = format!(" [{video_id}].{ext}").to_ascii_lowercase();
+        for path in &entries {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if name.to_ascii_lowercase().ends_with(&suffix)
+                && ytdlp::media_file_is_valid(path)
+            {
+                return Some(path.clone());
+            }
+        }
+    }
+    None
+}
+
+fn find_existing_download(job: &PendingJob) -> Option<(String, String)> {
+    if job.request.existing_file_policy != ExistingFilePolicy::Skip {
+        return None;
+    }
+    let video_id = ytdlp::youtube_video_id(&job.url);
+    if let Ok(history) = History::open_default() {
+        if let Ok(entries) = history.completed_files(&job.url, &job.destination, &job.mode) {
+            for (title, filepath) in entries {
+                let path = std::path::Path::new(filepath.trim());
+                if path.is_file()
+                    && path.starts_with(&job.destination)
+                    && ytdlp::media_file_is_valid(path)
+                {
+                    let resolved_title = if title.trim().is_empty() {
+                        title_from_existing_path(path, video_id.as_deref())
+                            .unwrap_or_else(|| job.url.clone())
+                    } else {
+                        title
+                    };
+                    return Some((resolved_title, filepath));
+                }
+            }
+        }
+    }
+    if let Some(id) = video_id {
+        if let Some(path) = find_youtube_existing_file(&job.destination, &id, job.request.preset) {
+            let title = title_from_existing_path(&path, Some(&id))
+                .unwrap_or_else(|| job.url.clone());
+            return Some((title, path.to_string_lossy().to_string()));
+        }
+    }
+    None
+}
+
+fn cleanup_zero_byte_temp(path: &std::path::Path) {
+    if !path.is_file() {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return;
+    };
+    let temp = path.with_file_name(format!("{stem}.temp.{ext}"));
+    if let Ok(metadata) = std::fs::metadata(&temp) {
+        if metadata.is_file() && metadata.len() == 0 {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
 fn run_ytdlp_capture(job: &PendingJob, args: &[String]) -> Result<String, String> {
     let mut cmd = Command::new(ytdlp::resolve_yt_dlp());
     cmd.args(args);
@@ -1252,6 +1341,37 @@ fn spawn_download(mut job: PendingJob, sender: Sender<Event>) {
                     emit_cancelled(&sender, &job, job.url.clone(), String::new());
                 }
             }
+            return;
+        }
+
+        if let Some((title, filepath)) = find_existing_download(&job) {
+            let path = PathBuf::from(&filepath);
+            let thumb_path = job_thumb_jpg(job.id);
+            if !thumb_path.is_file() {
+                let _ = generate_thumbnail(&path, &thumb_path);
+            }
+            let _ = sender.send(Event::Status {
+                id: job.id,
+                text: "El archivo ya existe y es válido; descarga omitida".to_string(),
+            });
+            if thumb_path.is_file() {
+                let _ = sender.send(Event::Thumbnail {
+                    id: job.id,
+                    path: thumb_path,
+                });
+            }
+            let _ = sender.send(Event::Finished {
+                id: job.id,
+                url: job.url.clone(),
+                title,
+                filepath,
+                destination: job.destination,
+                mode: job.mode,
+                success: true,
+                cancelled: false,
+                skipped_existing: true,
+                error: String::new(),
+            });
             return;
         }
 
@@ -1538,10 +1658,10 @@ fn spawn_download(mut job: PendingJob, sender: Sender<Event>) {
 
             let status = child.wait();
             clear_child(&job);
-            let err_lines = stderr_thread
+            let mut err_lines = stderr_thread
                 .and_then(|handle| handle.join().ok())
                 .unwrap_or_default();
-            let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
+            let mut success = status.as_ref().map(|s| s.success()).unwrap_or(false);
 
             if !success {
                 let stop = current_stop(&job);
@@ -1575,17 +1695,25 @@ fn spawn_download(mut job: PendingJob, sender: Sender<Event>) {
                 let needs_validation = existing_reported || (success && file_exists);
                 let valid = file_exists && ytdlp::media_file_is_valid(path);
                 if needs_validation && file_exists && !valid {
+                    cleanup_zero_byte_temp(path);
                     attempt = 1;
                     continue;
                 }
-                if success && existing_reported && valid {
+                if existing_reported && valid {
                     skipped_existing = true;
+                    if !success {
+                        success = true;
+                        err_lines.clear();
+                    }
                 }
             }
 
             break (success, status, err_lines, title, filepath);
         };
 
+        if skipped_existing {
+            cleanup_zero_byte_temp(std::path::Path::new(filepath.trim()));
+        }
         let _ = std::fs::remove_file(&job.request.title_file);
         let _ = std::fs::remove_file(&job.request.path_file);
         let _ = std::fs::remove_file(&job.request.meta_file);

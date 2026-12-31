@@ -107,6 +107,33 @@ impl History {
         Ok(entries)
     }
 
+    pub fn completed_files(
+        &self,
+        url: &str,
+        destination: &str,
+        mode: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT title, filepath FROM downloads
+                 WHERE url = ?1 AND destination = ?2 AND mode = ?3
+                   AND filepath != '' AND status IN ('Completado', 'Ya existía')
+                 ORDER BY id DESC LIMIT 10",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![url, destination, mode], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(entries)
+    }
+
     pub fn delete(&self, id: i64) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM downloads WHERE id = ?1", params![id])
