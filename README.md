@@ -86,7 +86,7 @@ sudo apt install ./deoiindlp_0.1.0_amd64.deb
 
 Luego abre **deoiinDLP** desde el menú de aplicaciones o ejecuta `deoiindlp`.
 
-El paquete declara `ffmpeg`, `yt-dlp`, `python3-mutagen`, `python3-secretstorage`, `xdg-utils`, `ca-certificates`, `libgtk-4-1 (>= 4.10)`, `libsqlite3-0` y `libc6 (>= 2.39)`; `nodejs` y `aria2` quedan como recomendados. Por el requisito de glibc y GTK, está pensado para Ubuntu 24.04+ o Debian 13+.
+El paquete declara `ffmpeg`, `yt-dlp`, `python3-mutagen`, `python3-secretstorage`, `xdg-utils`, `ca-certificates`, `libgtk-4-1 (>= 4.10)`, `libsqlite3-0` y `libc6 (>= 2.39)`; `aria2` queda como recomendado. `node` 22+ no se declara como dependencia porque algunas distros empaquetan versiones anteriores; la app lo detecta y avisa si es antiguo. Por el requisito de glibc y GTK, está pensado para Ubuntu 24.04+ o Debian 13+.
 
 ### AppImage
 

@@ -64,7 +64,7 @@ Section: video
 Priority: optional
 Architecture: ${ARCH}
 Depends: libc6 (>= 2.39), libgtk-4-1 (>= 4.10), libsqlite3-0, ffmpeg, yt-dlp, ca-certificates, python3-mutagen, python3-secretstorage, xdg-utils
-Recommends: aria2, nodejs
+Recommends: aria2
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Rodalvis <rodalvis-sys@users.noreply.github.com>
 Homepage: https://github.com/rodalvis-sys/deoiinDLP

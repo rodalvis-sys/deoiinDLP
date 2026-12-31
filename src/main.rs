@@ -2994,7 +2994,7 @@ fn missing_requirements() -> Vec<&'static str> {
         "yt-dlp" => ytdlp_available,
         "ffmpeg" => ytdlp::ffmpeg_available(),
         "ffprobe" => ytdlp::ffprobe_available(),
-        "node" => ytdlp::node_supported(),
+        "node" => ytdlp::node_supported() || ytdlp::command_exists("node"),
         "aria2c" => ytdlp::aria2c_available(),
         _ => true,
     });
@@ -3044,11 +3044,15 @@ fn requirement_summary() -> RequirementSummary {
     } else {
         format!("{} · {module_line}", join_spanish(&available))
     };
-    let state_line = if missing.is_empty() {
+    let node_old = ytdlp::command_exists("node") && !ytdlp::node_supported();
+    let mut state_line = if missing.is_empty() {
         "disponibles".to_string()
     } else {
         format!("faltan: {}", missing.join(", "))
     };
+    if node_old {
+        state_line.push_str(" · node antiguo (<22), actualízalo para YouTube");
+    }
 
     RequirementSummary {
         ytdlp_line,
