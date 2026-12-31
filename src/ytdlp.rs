@@ -77,6 +77,35 @@ pub fn browser_key(index: u32) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExistingFilePolicy {
+    #[default]
+    Skip,
+    Overwrite,
+}
+
+impl ExistingFilePolicy {
+    pub const LABELS: &'static [&'static str] = &[
+        "Saltar si el archivo existente es válido",
+        "Sobrescribir y volver a descargar",
+    ];
+
+    pub fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::Overwrite,
+            _ => Self::Skip,
+        }
+    }
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Skip => 0,
+            Self::Overwrite => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Preset {
     BestMp4,
@@ -468,6 +497,53 @@ pub fn ffprobe_available() -> bool {
     tool_runs("ffprobe", &["-version"])
 }
 
+pub fn media_file_is_valid(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return false;
+    }
+    if !ffprobe_available() {
+        // Without ffprobe we can only verify that the file is not empty.
+        return true;
+    }
+    let output = match Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return false,
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if !text.contains("codec_type=") {
+        return false;
+    }
+    if let Some(duration) = text
+        .lines()
+        .find_map(|line| line.strip_prefix("duration="))
+    {
+        if let Ok(seconds) = duration.trim().parse::<f64>() {
+            if seconds <= 0.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn parse_node_version(output: &str) -> Option<(u32, u32, u32)> {
     let version = output.trim().trim_start_matches('v');
     let mut parts = version.split('.');
@@ -714,6 +790,8 @@ pub struct DownloadRequest {
     pub has_node: bool,
     #[serde(default = "default_localized_metadata")]
     pub localized_metadata: bool,
+    #[serde(default)]
+    pub existing_file_policy: ExistingFilePolicy,
 }
 
 impl DownloadRequest {
@@ -746,9 +824,15 @@ impl DownloadRequest {
             "-o".to_string(),
             "%(title)s [%(id)s].%(ext)s".to_string(),
             "--newline".to_string(),
-            "--no-force-overwrites".to_string(),
-            "--continue".to_string(),
         ]);
+        match self.existing_file_policy {
+            ExistingFilePolicy::Skip => {
+                args.extend(["--no-force-overwrites".to_string(), "--continue".to_string()]);
+            }
+            ExistingFilePolicy::Overwrite => {
+                args.push("--force-overwrites".to_string());
+            }
+        }
         if yt_dlp_supports_option("--progress-delta") {
             args.extend(["--progress-delta".to_string(), "0.5".to_string()]);
         }
@@ -1538,6 +1622,42 @@ mod tests {
     }
 
     #[test]
+    fn applies_existing_file_policy_args() {
+        let mut req = test_request();
+        req.existing_file_policy = ExistingFilePolicy::Skip;
+        let args = req.build_args();
+        assert!(args.contains(&"--no-force-overwrites".to_string()));
+        assert!(args.contains(&"--continue".to_string()));
+        assert!(!args.contains(&"--force-overwrites".to_string()));
+
+        req.existing_file_policy = ExistingFilePolicy::Overwrite;
+        let args = req.build_args();
+        assert!(args.contains(&"--force-overwrites".to_string()));
+        assert!(!args.contains(&"--no-force-overwrites".to_string()));
+        assert!(!args.contains(&"--continue".to_string()));
+    }
+
+    #[test]
+    fn maps_existing_file_policy_indexes() {
+        assert_eq!(ExistingFilePolicy::from_index(0), ExistingFilePolicy::Skip);
+        assert_eq!(
+            ExistingFilePolicy::from_index(1),
+            ExistingFilePolicy::Overwrite
+        );
+        assert_eq!(ExistingFilePolicy::Skip.index(), 0);
+        assert_eq!(ExistingFilePolicy::Overwrite.index(), 1);
+        assert_eq!(
+            ExistingFilePolicy::default(),
+            ExistingFilePolicy::Skip
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_empty_media_files() {
+        assert!(!media_file_is_valid(Path::new("/tmp/deoiindlp-does-not-exist")));
+    }
+
+    #[test]
     fn maps_browser_indexes() {
         assert_eq!(browser_key(0), None);
         assert_eq!(browser_key(2), Some("brave"));
@@ -1568,6 +1688,7 @@ mod tests {
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: true,
             localized_metadata: true,
+            existing_file_policy: ExistingFilePolicy::Skip,
         };
         let args = req.build_args();
         assert!(args.contains(&"--cookies".to_string()));
@@ -1620,6 +1741,7 @@ mod tests {
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
             localized_metadata: false,
+            existing_file_policy: ExistingFilePolicy::Skip,
         };
         let args = req.build_args();
         assert!(args.contains(&"--ignore-errors".to_string()));
@@ -1653,6 +1775,7 @@ mod tests {
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
             localized_metadata: false,
+            existing_file_policy: ExistingFilePolicy::Skip,
         };
         let args = req.build_args();
         assert!(!args.contains(&"--write-subs".to_string()));
@@ -1682,6 +1805,7 @@ mod tests {
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
             localized_metadata: true,
+            existing_file_policy: ExistingFilePolicy::Skip,
         }
     }
 

@@ -21,9 +21,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ytdlp::{
-    BROWSER_LABELS, DownloadRequest, FormatReport, Preset, ProgressUpdate, analyze_formats,
-    browser_key, expanded_aria2c_path_env, format_eta, human_bytes, parse_aria2c_progress,
-    parse_progress, split_extra_args, yt_dlp_version,
+    BROWSER_LABELS, DownloadRequest, ExistingFilePolicy, FormatReport, Preset, ProgressUpdate,
+    analyze_formats, browser_key, expanded_aria2c_path_env, format_eta, human_bytes,
+    parse_aria2c_progress, parse_progress, split_extra_args, yt_dlp_version,
 };
 
 const APP_TITLE: &str = "deoiinDLP";
@@ -300,6 +300,7 @@ struct Settings {
     format_override: String,
     extra_args: String,
     max_concurrent: u32,
+    existing_file_policy: ExistingFilePolicy,
 }
 
 impl Default for Settings {
@@ -327,6 +328,7 @@ impl Default for Settings {
             format_override: String::new(),
             extra_args: String::new(),
             max_concurrent: 2,
+            existing_file_policy: ExistingFilePolicy::Skip,
         }
     }
 }
@@ -498,6 +500,7 @@ enum Event {
         mode: String,
         success: bool,
         cancelled: bool,
+        skipped_existing: bool,
         error: String,
     },
     Formats {
@@ -552,6 +555,7 @@ struct Ui {
     sublangs_entry: gtk::Entry,
     extra_entry: gtk::Entry,
     concurrent_spin: gtk::SpinButton,
+    existing_dd: gtk::DropDown,
     cookies_entry: gtk::Entry,
     browser_dd: gtk::DropDown,
     profile_entry: gtk::Entry,
@@ -925,6 +929,7 @@ fn collect_settings(ui: &Ui) -> Settings {
         format_override: ui.format_entry.text().trim().to_string(),
         extra_args: ui.extra_entry.text().to_string(),
         max_concurrent: ui.concurrent_spin.value_as_int().clamp(1, 10) as u32,
+        existing_file_policy: ExistingFilePolicy::from_index(ui.existing_dd.selected()),
     }
 }
 
@@ -944,6 +949,7 @@ fn apply_settings_to_job_request(request: &mut DownloadRequest, settings: &Setti
     };
     request.extra_args = split_extra_args(&settings.extra_args);
     request.has_node = ytdlp::node_supported();
+    request.existing_file_policy = settings.existing_file_policy;
 }
 
 fn apply_ui_settings(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -1096,7 +1102,7 @@ fn friendly_status(line: &str, is_audio: bool) -> String {
         return "yt-dlp reportó un error...".to_string();
     }
     if trimmed.starts_with("[download]") && trimmed.contains("has already been downloaded") {
-        return "El archivo ya existe; procesando…".to_string();
+        return "El archivo ya existe; comprobando si es válido…".to_string();
     }
     if trimmed.starts_with("[download] Destination:") {
         let rest = trimmed
@@ -1175,6 +1181,7 @@ fn emit_cancelled(sender: &Sender<Event>, job: &PendingJob, title: String, filep
         mode: job.mode.clone(),
         success: false,
         cancelled: true,
+        skipped_existing: false,
         error: String::new(),
     });
 }
@@ -1229,7 +1236,7 @@ fn run_ytdlp_capture(job: &PendingJob, args: &[String]) -> Result<String, String
     String::from_utf8(output.stdout).map_err(|err| err.to_string())
 }
 
-fn spawn_download(job: PendingJob, sender: Sender<Event>) {
+fn spawn_download(mut job: PendingJob, sender: Sender<Event>) {
     std::thread::spawn(move || {
         let _ = std::fs::remove_file(&job.request.title_file);
         let _ = std::fs::remove_file(&job.request.path_file);
@@ -1381,149 +1388,204 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
             text: "Iniciando descarga…".to_string(),
         });
 
-        let args = match &localized_info {
-            Some(path) => job.request.build_args_with_info(path),
-            None => job.request.build_args(),
-        };
-        let mut cmd = Command::new(ytdlp::resolve_yt_dlp());
-        cmd.args(&args);
-        if let Some(path_env) = expanded_aria2c_path_env() {
-            cmd.env("PATH", path_env);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                let _ = std::fs::remove_file(&info_path);
-                let _ = sender.send(Event::Finished {
+        let original_policy = job.request.existing_file_policy;
+        let mut attempt = 0u8;
+        let mut skipped_existing = false;
+        let (success, status, err_lines, title, filepath) = loop {
+            if attempt > 0 {
+                job.request.existing_file_policy = ExistingFilePolicy::Overwrite;
+                let _ = sender.send(Event::Status {
                     id: job.id,
-                    url: job.url.clone(),
-                    title: job.url,
-                    filepath: String::new(),
-                    destination: job.destination,
-                    mode: job.mode,
-                    success: false,
-                    cancelled: false,
-                    error: format!("No se pudo ejecutar yt-dlp: {err}"),
+                    text: "El archivo existente está dañado; volviendo a descargar…".to_string(),
                 });
-                return;
             }
-        };
+            let _ = std::fs::remove_file(&job.request.title_file);
+            let _ = std::fs::remove_file(&job.request.path_file);
+            let _ = std::fs::remove_file(&job.request.meta_file);
 
-        register_child(&job, child.id() as i32);
+            let args = match &localized_info {
+                Some(path) => job.request.build_args_with_info(path),
+                None => job.request.build_args(),
+            };
+            let mut cmd = Command::new(ytdlp::resolve_yt_dlp());
+            cmd.args(&args);
+            if let Some(path_env) = expanded_aria2c_path_env() {
+                cmd.env("PATH", path_env);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
 
-        let stderr_thread = child.stderr.take().map(|stderr| {
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let reader = std::io::BufReader::new(stderr);
-                let mut lines: Vec<String> = Vec::new();
-                for line in reader.lines().map_while(Result::ok) {
-                    let line = line.trim().to_string();
-                    if !line.is_empty() {
-                        if lines.len() >= 15 {
-                            lines.remove(0);
-                        }
-                        lines.push(line);
-                    }
-                }
-                lines
-            })
-        });
-
-        let mut meta_sent = false;
-        if let Some(stdout) = child.stdout.take() {
-            use std::io::BufRead;
-            let reader = std::io::BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if !thumb_sent && thumb_path.is_file() {
-                    thumb_sent = true;
-                    let _ = sender.send(Event::Thumbnail {
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&info_path);
+                    let _ = sender.send(Event::Finished {
                         id: job.id,
-                        path: thumb_path.clone(),
+                        url: job.url.clone(),
+                        title: job.url,
+                        filepath: String::new(),
+                        destination: job.destination,
+                        mode: job.mode,
+                        success: false,
+                        cancelled: false,
+                        skipped_existing: false,
+                        error: format!("No se pudo ejecutar yt-dlp: {err}"),
                     });
+                    return;
                 }
-                if !meta_sent {
-                    if let Some((title, channel)) = read_meta_file(&job.request.meta_file) {
-                        meta_sent = true;
-                        let _ = sender.send(Event::Meta {
+            };
+
+            register_child(&job, child.id() as i32);
+
+            let stderr_thread = child.stderr.take().map(|stderr| {
+                std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    let reader = std::io::BufReader::new(stderr);
+                    let mut lines: Vec<String> = Vec::new();
+                    for line in reader.lines().map_while(Result::ok) {
+                        let line = line.trim().to_string();
+                        if !line.is_empty() {
+                            if lines.len() >= 15 {
+                                lines.remove(0);
+                            }
+                            lines.push(line);
+                        }
+                    }
+                    lines
+                })
+            });
+
+            let mut meta_sent = false;
+            let mut existing_reported = false;
+            let mut existing_path = String::new();
+            if let Some(stdout) = child.stdout.take() {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if !thumb_sent && thumb_path.is_file() {
+                        thumb_sent = true;
+                        let _ = sender.send(Event::Thumbnail {
                             id: job.id,
-                            title,
-                            channel,
+                            path: thumb_path.clone(),
+                        });
+                    }
+                    if !meta_sent {
+                        if let Some((title, channel)) = read_meta_file(&job.request.meta_file) {
+                            meta_sent = true;
+                            let _ = sender.send(Event::Meta {
+                                id: job.id,
+                                title,
+                                channel,
+                            });
+                        }
+                    }
+                    if let Some(update) =
+                        parse_progress(&line).or_else(|| parse_aria2c_progress(&line))
+                    {
+                        let _ = sender.send(Event::Progress {
+                            id: job.id,
+                            update,
+                        });
+                        continue;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("[youtube]")
+                        || trimmed.starts_with("[info]")
+                        || trimmed.starts_with("[generic]")
+                        || trimmed.starts_with("[vimeo]")
+                    {
+                        continue;
+                    }
+                    if trimmed.starts_with("[download]")
+                        && trimmed.contains("has already been downloaded")
+                    {
+                        existing_reported = true;
+                        if let Some(path) = trimmed
+                            .strip_prefix("[download]")
+                            .map(str::trim)
+                            .and_then(|rest| rest.strip_suffix(" has already been downloaded"))
+                            .map(str::trim)
+                        {
+                            if !path.is_empty() {
+                                existing_path = path.to_string();
+                            }
+                        }
+                    }
+                    if trimmed.starts_with("[download] Destination:")
+                        || (trimmed.starts_with("[download]")
+                            && trimmed.contains("has already been downloaded"))
+                        || trimmed.starts_with("[Merger]")
+                        || trimmed.starts_with("[ExtractAudio]")
+                        || trimmed.starts_with("[Embed")
+                        || trimmed.starts_with("[Metadata]")
+                        || trimmed.starts_with("[Fixup")
+                        || trimmed.starts_with("ERROR")
+                    {
+                        let _ = sender.send(Event::Status {
+                            id: job.id,
+                            text: friendly_status(trimmed, job.request.preset.is_audio()),
                         });
                     }
                 }
-                if let Some(update) =
-                    parse_progress(&line).or_else(|| parse_aria2c_progress(&line))
-                {
-                    let _ = sender.send(Event::Progress {
-                        id: job.id,
-                        update,
-                    });
-                    continue;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty()
-                    || trimmed.starts_with("[youtube]")
-                    || trimmed.starts_with("[info]")
-                    || trimmed.starts_with("[generic]")
-                    || trimmed.starts_with("[vimeo]")
-                {
-                    continue;
-                }
-                if trimmed.starts_with("[download] Destination:")
-                    || (trimmed.starts_with("[download]")
-                        && trimmed.contains("has already been downloaded"))
-                    || trimmed.starts_with("[Merger]")
-                    || trimmed.starts_with("[ExtractAudio]")
-                    || trimmed.starts_with("[Embed")
-                    || trimmed.starts_with("[Metadata]")
-                    || trimmed.starts_with("[Fixup")
-                    || trimmed.starts_with("ERROR")
-                {
-                    let _ = sender.send(Event::Status {
-                        id: job.id,
-                        text: friendly_status(trimmed, job.request.preset.is_audio()),
-                    });
+            }
+
+            let status = child.wait();
+            clear_child(&job);
+            let err_lines = stderr_thread
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
+
+            if !success {
+                let stop = current_stop(&job);
+                if let Some(reason) = stop {
+                    let _ = std::fs::remove_file(&job.request.title_file);
+                    let _ = std::fs::remove_file(&job.request.path_file);
+                    let _ = std::fs::remove_file(&job.request.meta_file);
+                    let _ = std::fs::remove_file(&info_path);
+                    match reason {
+                        StopReason::Pause => {
+                            let _ = sender.send(Event::Paused { job });
+                        }
+                        StopReason::Cancel => {
+                            emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                        }
+                    }
+                    return;
                 }
             }
-        }
 
-        let status = child.wait();
-        clear_child(&job);
-        let err_lines = stderr_thread
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-        let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
-
-        if !success {
-            let stop = current_stop(&job);
-            if let Some(reason) = stop {
-                let _ = std::fs::remove_file(&job.request.title_file);
-                let _ = std::fs::remove_file(&job.request.path_file);
-                let _ = std::fs::remove_file(&job.request.meta_file);
-                let _ = std::fs::remove_file(&info_path);
-                match reason {
-                    StopReason::Pause => {
-                        let _ = sender.send(Event::Paused { job });
-                    }
-                    StopReason::Cancel => {
-                        emit_cancelled(&sender, &job, job.url.clone(), String::new());
-                    }
-                }
-                return;
+            let title = read_last_line(&job.request.title_file).unwrap_or_default();
+            let mut filepath = read_last_line(&job.request.path_file).unwrap_or_default();
+            if filepath.trim().is_empty() && existing_reported {
+                filepath = existing_path.clone();
             }
-        }
 
-        let title = read_last_line(&job.request.title_file).unwrap_or_default();
-        let filepath = read_last_line(&job.request.path_file).unwrap_or_default();
+            if attempt == 0 && original_policy == ExistingFilePolicy::Skip {
+                let file = filepath.trim();
+                let path = std::path::Path::new(file);
+                let file_exists = !file.is_empty() && path.exists();
+                let needs_validation = existing_reported || (success && file_exists);
+                let valid = file_exists && ytdlp::media_file_is_valid(path);
+                if needs_validation && file_exists && !valid {
+                    attempt = 1;
+                    continue;
+                }
+                if success && existing_reported && valid {
+                    skipped_existing = true;
+                }
+            }
+
+            break (success, status, err_lines, title, filepath);
+        };
+
         let _ = std::fs::remove_file(&job.request.title_file);
         let _ = std::fs::remove_file(&job.request.path_file);
         let _ = std::fs::remove_file(&job.request.meta_file);
@@ -1572,6 +1634,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
             mode: job.mode,
             success,
             cancelled: false,
+            skipped_existing: success && skipped_existing,
             error,
         });
     });
@@ -2670,18 +2733,27 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
             mode,
             success,
             cancelled,
+            skipped_existing,
             error,
         } => {
             let mut st = state.borrow_mut();
             st.running_jobs.remove(&id);
             let final_status = if cancelled {
                 "Cancelado"
+            } else if success && skipped_existing {
+                "Ya existía"
             } else if success {
                 "Completado"
             } else {
                 "Error"
             };
-            let final_detail = if success {
+            let final_detail = if success && skipped_existing {
+                if filepath.is_empty() {
+                    "El archivo ya existe y es válido; descarga omitida".to_string()
+                } else {
+                    format!("El archivo ya existe y es válido; no se volvió a descargar: {filepath}")
+                }
+            } else if success {
                 if filepath.is_empty() {
                     format!("Guardado en {destination}")
                 } else {
@@ -2790,6 +2862,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                             thumbnail: settings.thumbnail,
                             embed_metadata: settings.embed_metadata,
                             localized_metadata: settings.localized_metadata,
+                            existing_file_policy: settings.existing_file_policy,
                             playlist: false,
                             sub_langs: settings.sub_langs.clone(),
                             format_override: if settings.format_override.is_empty() {
@@ -2919,6 +2992,7 @@ struct UiBuilder {
     aria2_check: Option<gtk::CheckButton>,
     conn_spin: Option<gtk::SpinButton>,
     concurrent_spin: Option<gtk::SpinButton>,
+    existing_dd: Option<gtk::DropDown>,
     extra_entry: Option<gtk::Entry>,
     format_btn: Option<gtk::Button>,
     download_btn: Option<gtk::Button>,
@@ -3707,6 +3781,13 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
         .build();
     extra_entry.add_css_class("entry-field");
 
+    let existing_label = field_label("Si el archivo ya existe:");
+    let existing_dd = gtk::DropDown::from_strings(ExistingFilePolicy::LABELS);
+    existing_dd.set_hexpand(true);
+    existing_dd.set_tooltip_text(Some(
+        "Saltar: si el archivo final existe y ffprobe lo valida, no se vuelve a descargar; si está dañado se sobrescribe una vez. Sobrescribir: se descarta el archivo existente y se descarga de nuevo desde cero con --force-overwrites.",
+    ));
+
     opt_grid.attach(&subs_check, 0, 0, 3, 1);
     opt_grid.attach(&sublangs_label, 0, 1, 1, 1);
     opt_grid.attach(&sublangs_entry, 1, 1, 2, 1);
@@ -3721,6 +3802,8 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     opt_grid.attach(&concurrent_row, 0, 9, 3, 1);
     opt_grid.attach(&extra_label, 0, 10, 1, 1);
     opt_grid.attach(&extra_entry, 1, 10, 2, 1);
+    opt_grid.attach(&existing_label, 0, 11, 1, 1);
+    opt_grid.attach(&existing_dd, 1, 11, 2, 1);
 
     card.append(&opt_grid);
     page.append(&card);
@@ -3752,6 +3835,7 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.aria2_check = Some(aria2_check);
     ui_builder.conn_spin = Some(conn_spin);
     ui_builder.concurrent_spin = Some(concurrent_spin);
+    ui_builder.existing_dd = Some(existing_dd);
     ui_builder.extra_entry = Some(extra_entry);
     ui_builder.settings_close_btn = Some(close_btn);
     ui_builder.settings_window = Some(window.clone());
@@ -4004,6 +4088,7 @@ fn build_ui(app: &gtk::Application) {
         sublangs_entry: builder.sublangs_entry.take().unwrap(),
         extra_entry: builder.extra_entry.take().unwrap(),
         concurrent_spin: builder.concurrent_spin.take().unwrap(),
+        existing_dd: builder.existing_dd.take().unwrap(),
         cookies_entry: builder.cookies_entry.take().unwrap(),
         browser_dd: builder.browser_dd.take().unwrap(),
         profile_entry: builder.profile_entry.take().unwrap(),
@@ -4070,6 +4155,8 @@ fn build_ui(app: &gtk::Application) {
     ui.extra_entry.set_text(&settings.extra_args);
     ui.concurrent_spin
         .set_value(settings.max_concurrent.clamp(1, 10) as f64);
+    ui.existing_dd
+        .set_selected(settings.existing_file_policy.index());
     ui.cookies_entry.set_text(&settings.cookies_file);
     ui.browser_dd
         .set_selected(settings.browser_index.min(BROWSER_LABELS.len() as u32 - 1));
@@ -4118,6 +4205,11 @@ fn build_ui(app: &gtk::Application) {
         for spin in spins {
             wire_live_spin(spin, &ui, &state);
         }
+        let ui_c = ui.clone();
+        let state_c = state.clone();
+        ui.existing_dd.connect_selected_notify(move |_| {
+            apply_ui_settings(&ui_c, &state_c);
+        });
     }
 
     // Sidebar navigation.
@@ -4420,6 +4512,7 @@ fn build_ui(app: &gtk::Application) {
                 thumbnail: settings.thumbnail,
                 embed_metadata: settings.embed_metadata,
                 localized_metadata: settings.localized_metadata,
+                existing_file_policy: settings.existing_file_policy,
                 playlist: settings.playlist,
                 sub_langs: settings.sub_langs.clone(),
                 format_override: if settings.format_override.is_empty() {
