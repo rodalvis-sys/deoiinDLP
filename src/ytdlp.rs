@@ -507,6 +507,14 @@ impl DownloadRequest {
 
         if !self.playlist {
             args.push("--no-playlist".to_string());
+            if self
+                .urls
+                .iter()
+                .any(|url| url_is_pure_playlist_link(url))
+            {
+                args.push("--playlist-items".to_string());
+                args.push("1".to_string());
+            }
         }
 
         self.push_connection_args(&mut args);
@@ -600,6 +608,14 @@ impl DownloadRequest {
         ];
         if !self.playlist {
             args.push("--no-playlist".to_string());
+        }
+        if self
+            .urls
+            .iter()
+            .any(|url| url_is_playlist_link(url))
+        {
+            args.push("--playlist-items".to_string());
+            args.push("1".to_string());
         }
         self.push_connection_args(&mut args);
         if let Some(path) = info_json {
@@ -712,6 +728,209 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn url_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn url_path(url: &str) -> &str {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let path = rest.split_once('/').map(|(_, rest)| rest).unwrap_or("");
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
+pub fn url_is_playlist_link(url: &str) -> bool {
+    if url_query_param(url, "list")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let path = url_path(url).to_ascii_lowercase();
+    let trimmed = path.trim_matches('/');
+    if trimmed == "playlist" || trimmed.starts_with("playlist/") {
+        return true;
+    }
+    trimmed
+        .split('/')
+        .any(|segment| segment == "playlist" || segment == "playlists")
+}
+
+pub fn url_is_pure_playlist_link(url: &str) -> bool {
+    url_is_playlist_link(url) && youtube_video_id(url).is_none()
+}
+
+pub fn should_expand_playlist(url: &str, playlist_setting: bool) -> bool {
+    url_is_pure_playlist_link(url) || (playlist_setting && url_is_playlist_link(url))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistEntry {
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistExpansion {
+    pub title: String,
+    pub entries: Vec<PlaylistEntry>,
+}
+
+fn playlist_entry_from_json(value: &serde_json::Value) -> Option<PlaylistEntry> {
+    let object = value.as_object()?;
+    let id = object
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let mut url = object
+        .get("webpage_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| object.get("url").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if id.is_empty() {
+            return None;
+        }
+        let ie_key = object
+            .get("ie_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ie_key.is_empty() || ie_key.contains("youtube") {
+            url = format!("https://www.youtube.com/watch?v={id}");
+        } else {
+            return None;
+        }
+    }
+    let title = object
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let channel = object
+        .get("channel")
+        .or_else(|| object.get("uploader"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(PlaylistEntry {
+        url,
+        title,
+        channel,
+    })
+}
+
+pub fn parse_playlist_expansion(json: &str) -> Result<PlaylistExpansion, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("JSON inválido: {err}"))?;
+    let is_playlist = value.get("_type").and_then(|v| v.as_str()) == Some("playlist");
+    let title = value
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut entries = Vec::new();
+    if is_playlist {
+        if let Some(items) = value.get("entries").and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(entry) = playlist_entry_from_json(item) {
+                    entries.push(entry);
+                }
+            }
+        }
+    } else if let Some(entry) = playlist_entry_from_json(&value) {
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return Err("La lista de reproducción no tiene elementos descargables.".to_string());
+    }
+    Ok(PlaylistExpansion { title, entries })
+}
+
+pub fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' => '_',
+            '\0' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut trimmed = collapsed.trim_matches('.').trim().to_string();
+    if trimmed.chars().count() > 150 {
+        trimmed = trimmed.chars().take(150).collect::<String>();
+        trimmed = trimmed.trim().to_string();
+    }
+    if trimmed.is_empty() {
+        "Lista de reproducción".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn extract_playlist(
+    url: &str,
+    cookies_file: Option<&Path>,
+    cookies_browser: Option<&str>,
+    extra_args: &[String],
+    has_node: bool,
+) -> Result<PlaylistExpansion, String> {
+    let mut cmd = Command::new(resolve_yt_dlp());
+    cmd.args([
+        "--flat-playlist",
+        "--skip-download",
+        "-J",
+        "--no-warnings",
+        "--yes-playlist",
+    ]);
+    if let Some(file) = cookies_file {
+        cmd.arg("--cookies").arg(file);
+    }
+    if let Some(browser) = cookies_browser {
+        cmd.arg("--cookies-from-browser").arg(browser);
+    }
+    if has_node {
+        cmd.args(["--js-runtimes", "node", "--remote-components", "ejs:github"]);
+    }
+    cmd.args(["--extractor-args", "youtube:lang=es"]);
+    cmd.args(extra_args);
+    cmd.arg(url);
+    let output = cmd
+        .output()
+        .map_err(|err| format!("No se pudo ejecutar yt-dlp: {err}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(8).collect();
+        let msg = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        return Err(if msg.is_empty() {
+            "yt-dlp no pudo leer la lista de reproducción.".to_string()
+        } else {
+            msg
+        });
+    }
+    parse_playlist_expansion(&String::from_utf8_lossy(&output.stdout))
 }
 
 pub fn is_localized_thumbnail_url(url: &str) -> bool {
@@ -1340,5 +1559,85 @@ mod tests {
         assert!(thumb_args.contains(&"--load-info-json".to_string()));
         assert!(thumb_args.contains(&"/tmp/info.json".to_string()));
         assert!(!thumb_args.contains(&"https://www.youtube.com/watch?v=qExxP4OKhfM".to_string()));
+    }
+
+    #[test]
+    fn detects_playlist_links_and_expansion_rules() {
+        let pure = "https://music.youtube.com/playlist?list=PLEdarp_Ew4NM&si=abc";
+        let watch_in_list = "https://www.youtube.com/watch?v=qExxP4OKhfM&list=PL123";
+        let watch = "https://www.youtube.com/watch?v=qExxP4OKhfM";
+        assert!(url_is_playlist_link(pure));
+        assert!(url_is_pure_playlist_link(pure));
+        assert!(url_is_playlist_link(watch_in_list));
+        assert!(!url_is_pure_playlist_link(watch_in_list));
+        assert!(!url_is_playlist_link(watch));
+        assert!(should_expand_playlist(pure, false));
+        assert!(should_expand_playlist(pure, true));
+        assert!(!should_expand_playlist(watch_in_list, false));
+        assert!(should_expand_playlist(watch_in_list, true));
+        assert!(!should_expand_playlist(watch, true));
+    }
+
+    #[test]
+    fn parses_playlist_expansion_entries() {
+        let json = r#"{
+            "_type": "playlist",
+            "title": "Música para leer",
+            "entries": [
+                {
+                    "_type": "url",
+                    "id": "nMKy61ylsrU",
+                    "title": "May Be",
+                    "url": "https://music.youtube.com/watch?v=nMKy61ylsrU",
+                    "ie_key": "Youtube",
+                    "channel": "YIRUMA place / 이루마 official"
+                },
+                {
+                    "_type": "url",
+                    "id": "-cosoU8M1Ec",
+                    "title": "I",
+                    "url": "https://music.youtube.com/watch?v=-cosoU8M1Ec",
+                    "uploader": "YIRUMA place / 이루마 official"
+                },
+                {"_type": "url", "id": "abc", "title": "Sin enlace útil", "ie_key": "Other"}
+            ]
+        }"#;
+        let parsed = parse_playlist_expansion(json).unwrap();
+        assert_eq!(parsed.title, "Música para leer");
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].url, "https://music.youtube.com/watch?v=nMKy61ylsrU");
+        assert_eq!(parsed.entries[0].title, "May Be");
+        assert_eq!(parsed.entries[0].channel, "YIRUMA place / 이루마 official");
+        assert_eq!(parsed.entries[1].channel, "YIRUMA place / 이루마 official");
+        let empty = parse_playlist_expansion(r#"{"_type":"playlist","entries":[]}"#);
+        assert!(empty.is_err());
+    }
+
+    #[test]
+    fn sanitizes_playlist_folder_names() {
+        assert_eq!(sanitize_folder_name("Música para leer"), "Música para leer");
+        assert_eq!(sanitize_folder_name("A/B\\C"), "A_B_C");
+        assert_eq!(sanitize_folder_name("  ..  "), "Lista de reproducción");
+        assert_eq!(sanitize_folder_name("Lista\tnueva\notra"), "Lista nueva otra");
+    }
+
+    #[test]
+    fn prevents_thumbnail_prefetch_from_walking_whole_playlist() {
+        let mut req = test_request();
+        req.urls = vec!["https://music.youtube.com/playlist?list=PL123".to_string()];
+        req.playlist = false;
+        let args = req.build_args();
+        assert!(args.contains(&"--no-playlist".to_string()));
+        let position = args
+            .iter()
+            .position(|arg| arg == "--playlist-items")
+            .expect("debe limitar la lista pura a un elemento");
+        assert_eq!(args[position + 1], "1");
+        let thumb_args = req.build_thumbnail_args();
+        let position = thumb_args
+            .iter()
+            .position(|arg| arg == "--playlist-items")
+            .expect("la miniatura no debe recorrer toda la lista");
+        assert_eq!(thumb_args[position + 1], "1");
     }
 }

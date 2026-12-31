@@ -40,7 +40,8 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 - **Progreso en tiempo real**: porcentaje, tamaño descargado, velocidad, tiempo restante, estado de posprocesado, pausa, reanudación y cancelación con botones de icono.
 - **Cola persistente**: las descargas en curso, en cola o pausadas se guardan en `~/.local/state/deoiindlp/queue.json`; al cerrar la aplicación o reiniciar el equipo se retoman automáticamente, continuando los archivos parciales con `yt-dlp --continue`.
 - **Historial en SQLite**: estado, formato, fecha, ruta y miniatura de cada descarga; permite reproducir el archivo, abrir la carpeta, reintentar (solo si falló o se canceló), borrar entradas o limpiar todo. Los archivos que ya no existen aparecen tachados.
-- **Opciones de `yt-dlp`**: SponsorBlock, listas de reproducción y un campo de argumentos adicionales para cualquier opción no expuesta en la interfaz.
+- **Listas de reproducción**: los enlaces de lista se expanden con `yt-dlp --flat-playlist` y cada elemento entra como un trabajo independiente en la cola, guardándose dentro de una subcarpeta con el nombre de la lista. Los listados largos se procesan por separado y respetan las descargas simultáneas configuradas.
+- **Opciones de `yt-dlp`**: SponsorBlock y un campo de argumentos adicionales para cualquier opción no expuesta en la interfaz.
 - **Configuración persistente** en `~/.config/deoiindlp/settings.json`.
 
 ## Requisitos
@@ -117,7 +118,7 @@ Los artefactos y las firmas se guardan en `dist/`. El script de la AppImage desc
 
 1. En la pestaña **Descargar**, pulsa **Añadir descarga**.
 2. Pega uno o varios enlaces, elige la carpeta de destino y el formato (video o audio).
-3. Opcionalmente, en **Opciones avanzadas** ajusta subtítulos, miniatura, metadatos, el uso de título y miniatura en español de YouTube, SponsorBlock, aria2c, descargas simultáneas o argumentos de `yt-dlp`.
+3. Opcionalmente, en **Opciones avanzadas** ajusta subtítulos, miniatura, metadatos, el uso de título y miniatura en español de YouTube, SponsorBlock, aria2c, descargas simultáneas o argumentos de `yt-dlp`. Un enlace de lista de reproducción siempre se expande elemento por elemento; la casilla de lista solo controla si un enlace de video que pertenece a una lista debe encolar toda la lista.
 4. Si el sitio pide iniciar sesión, configura las cookies en la pestaña **Galletas**.
 5. Pulsa **Descargar** en la ventana de añadir descarga. La ventana se cierra y la descarga aparece en la lista de la pestaña **Descargar**.
 

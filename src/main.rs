@@ -435,6 +435,7 @@ struct AppState {
     jobs: HashMap<u64, JobUi>,
     thumbs_pending: HashSet<i64>,
     thumbs_failed: HashSet<i64>,
+    pending_expansions: usize,
     history: History,
     settings: Settings,
     sender: Sender<Event>,
@@ -472,6 +473,22 @@ enum Event {
         url: String,
         result: Result<FormatReport, String>,
     },
+    Expanded {
+        result: Result<ytdlp::PlaylistExpansion, String>,
+        settings: Settings,
+        preset: Preset,
+        cookies_file: Option<PathBuf>,
+        cookies_browser: Option<String>,
+        extra_args: Vec<String>,
+        has_node: bool,
+    },
+    RestoredPlaylist {
+        template: PendingJob,
+        paused: bool,
+        title: String,
+        channel: String,
+        result: Result<ytdlp::PlaylistExpansion, String>,
+    },
     Thumbnail {
         id: u64,
         path: PathBuf,
@@ -508,6 +525,7 @@ struct Ui {
     browser_dd: gtk::DropDown,
     profile_entry: gtk::Entry,
     add_download_btn: gtk::Button,
+    add_submit_btn: gtk::Button,
     add_window: gtk::Window,
     dl_list: gtk::ListBox,
     dl_empty: gtk::Label,
@@ -1691,6 +1709,43 @@ fn wire_job_buttons(
     }
 }
 
+fn new_pending_job(
+    state: &Rc<RefCell<AppState>>,
+    url: String,
+    request_template: &DownloadRequest,
+    preset: Preset,
+    destination: String,
+) -> PendingJob {
+    let mut st = state.borrow_mut();
+    st.next_id += 1;
+    let id = st.next_id;
+    let tmp = std::env::temp_dir();
+    let title_file = tmp.join(format!("deoiindlp-{id}-title.txt"));
+    let path_file = tmp.join(format!("deoiindlp-{id}-path.txt"));
+    let meta_file = tmp.join(format!("deoiindlp-{id}-meta.txt"));
+    let thumb_file = job_thumb_base(id);
+    let _ = std::fs::remove_file(&title_file);
+    let _ = std::fs::remove_file(&path_file);
+    let _ = std::fs::remove_file(&meta_file);
+    let _ = std::fs::remove_file(job_thumb_jpg(id));
+    let mut request = request_template.clone();
+    request.urls = vec![url.clone()];
+    request.destination = PathBuf::from(&destination);
+    request.title_file = title_file;
+    request.path_file = path_file;
+    request.meta_file = meta_file;
+    request.thumb_file = thumb_file;
+    PendingJob {
+        id,
+        url,
+        request,
+        pgid: Arc::new(Mutex::new(None)),
+        stop: Arc::new(Mutex::new(None)),
+        mode: preset.label().to_string(),
+        destination,
+    }
+}
+
 fn register_job(
     ui: &Rc<Ui>,
     state: &Rc<RefCell<AppState>>,
@@ -2406,6 +2461,133 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 ),
             }
         }
+        Event::Expanded {
+            result,
+            settings,
+            preset,
+            cookies_file,
+            cookies_browser,
+            extra_args,
+            has_node,
+        } => {
+            let mut error: Option<String> = None;
+            match result {
+                Ok(expansion) => {
+                    let base = PathBuf::from(&settings.destination);
+                    let folder = base.join(ytdlp::sanitize_folder_name(&expansion.title));
+                    if let Err(err) = std::fs::create_dir_all(&folder) {
+                        error = Some(format!("No se pudo crear la carpeta de la lista: {err}"));
+                    } else {
+                        let destination = folder.to_string_lossy().to_string();
+                        let template = DownloadRequest {
+                            urls: Vec::new(),
+                            destination: folder,
+                            preset,
+                            cookies_file,
+                            cookies_browser,
+                            use_aria2c: settings.use_aria2c,
+                            aria2c_connections: settings.aria2c_connections,
+                            sponsorblock: settings.sponsorblock,
+                            subtitles: settings.subtitles,
+                            thumbnail: settings.thumbnail,
+                            embed_metadata: settings.embed_metadata,
+                            localized_metadata: settings.localized_metadata,
+                            playlist: false,
+                            sub_langs: settings.sub_langs.clone(),
+                            format_override: if settings.format_override.is_empty() {
+                                None
+                            } else {
+                                Some(settings.format_override.clone())
+                            },
+                            extra_args: extra_args.clone(),
+                            title_file: PathBuf::new(),
+                            path_file: PathBuf::new(),
+                            meta_file: PathBuf::new(),
+                            thumb_file: PathBuf::new(),
+                            has_node,
+                        };
+                        for entry in expansion.entries {
+                            let job = new_pending_job(
+                                state,
+                                entry.url,
+                                &template,
+                                preset,
+                                destination.clone(),
+                            );
+                            register_job(
+                                ui,
+                                state,
+                                job,
+                                false,
+                                entry.title,
+                                entry.channel,
+                            );
+                        }
+                        pump_queue(ui, state);
+                    }
+                }
+                Err(err) => error = Some(err),
+            }
+            let remaining = {
+                let mut st = state.borrow_mut();
+                st.pending_expansions = st.pending_expansions.saturating_sub(1);
+                st.pending_expansions
+            };
+            if let Some(err) = error {
+                show_error(
+                    &ui.window,
+                    "No se pudo leer la lista de reproducción",
+                    &err,
+                );
+            }
+            if remaining == 0 {
+                ui.add_submit_btn.set_sensitive(true);
+                ui.add_submit_btn.set_label("Descargar");
+                ui.add_window.close();
+                ui.url_view.buffer().set_text("");
+            }
+        }
+        Event::RestoredPlaylist {
+            template,
+            paused,
+            title,
+            channel,
+            result,
+        } => match result {
+            Ok(expansion) => {
+                let base = PathBuf::from(&template.destination);
+                let folder = base.join(ytdlp::sanitize_folder_name(&expansion.title));
+                if let Err(err) = std::fs::create_dir_all(&folder) {
+                    show_error(
+                        &ui.window,
+                        "No se pudo crear la carpeta de la lista",
+                        &format!("{}: {err}", folder.display()),
+                    );
+                    register_job(ui, state, template, paused, title, channel);
+                    pump_queue(ui, state);
+                    return;
+                }
+                let destination = folder.to_string_lossy().to_string();
+                let mut request_template = template.request.clone();
+                request_template.destination = folder;
+                request_template.playlist = false;
+                for entry in expansion.entries {
+                    let job = new_pending_job(
+                        state,
+                        entry.url,
+                        &request_template,
+                        template.request.preset,
+                        destination.clone(),
+                    );
+                    register_job(ui, state, job, paused, entry.title, entry.channel);
+                }
+                pump_queue(ui, state);
+            }
+            Err(_) => {
+                register_job(ui, state, template, paused, title, channel);
+                pump_queue(ui, state);
+            }
+        },
     }
 }
 
@@ -3003,8 +3185,11 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     let sponsor_check =
         gtk::CheckButton::with_label("Eliminar segmentos patrocinados (SponsorBlock)");
     let playlist_check = gtk::CheckButton::with_label(
-        "Descargar la lista de reproducción completa si el enlace es una lista",
+        "Si el enlace es un video dentro de una lista, poner en cola toda la lista",
     );
+    playlist_check.set_tooltip_text(Some(
+        "Los enlaces de listas de reproducción siempre se añaden elemento por elemento a la cola en una carpeta con el nombre de la lista.",
+    ));
 
     let sublangs_label = field_label("Idiomas de subtítulos:");
     let sublangs_entry = gtk::Entry::builder()
@@ -3356,6 +3541,7 @@ fn build_ui(app: &gtk::Application) {
         browser_dd: builder.browser_dd.take().unwrap(),
         profile_entry: builder.profile_entry.take().unwrap(),
         add_download_btn: builder.add_download_btn.take().unwrap(),
+        add_submit_btn: builder.download_btn.take().unwrap(),
         add_window: builder.add_window.take().unwrap(),
         dl_list: builder.dl_list.take().unwrap(),
         dl_empty: builder.dl_empty.take().unwrap(),
@@ -3416,6 +3602,7 @@ fn build_ui(app: &gtk::Application) {
         jobs: HashMap::new(),
         thumbs_pending: HashSet::new(),
         thumbs_failed: HashSet::new(),
+        pending_expansions: 0,
         history,
         settings,
         sender,
@@ -3650,7 +3837,7 @@ fn build_ui(app: &gtk::Application) {
     {
         let ui_c = ui.clone();
         let state_c = state.clone();
-        let download_btn = builder.download_btn.take().unwrap();
+        let download_btn = ui.add_submit_btn.clone();
         download_btn.connect_clicked(move |_| {
             let urls = ui_c.urls();
             if urls.is_empty() {
@@ -3708,58 +3895,52 @@ fn build_ui(app: &gtk::Application) {
             let extra_args = split_extra_args(&settings.extra_args);
             let has_node = command_exists("node");
 
-            for url in urls {
-                let job = {
-                    let mut st = state_c.borrow_mut();
-                    st.next_id += 1;
-                    let id = st.next_id;
-                    let tmp = std::env::temp_dir();
-                    let title_file = tmp.join(format!("deoiindlp-{id}-title.txt"));
-                    let path_file = tmp.join(format!("deoiindlp-{id}-path.txt"));
-                    let meta_file = tmp.join(format!("deoiindlp-{id}-meta.txt"));
-                    let thumb_file = job_thumb_base(id);
-                    let _ = std::fs::remove_file(&title_file);
-                    let _ = std::fs::remove_file(&path_file);
-                    let _ = std::fs::remove_file(&meta_file);
-                    let _ = std::fs::remove_file(job_thumb_jpg(id));
+            let template = DownloadRequest {
+                urls: Vec::new(),
+                destination: dest_path.clone(),
+                preset,
+                cookies_file: cookies_file.clone(),
+                cookies_browser: cookies_browser.clone(),
+                use_aria2c: settings.use_aria2c,
+                aria2c_connections: settings.aria2c_connections,
+                sponsorblock: settings.sponsorblock,
+                subtitles: settings.subtitles,
+                thumbnail: settings.thumbnail,
+                embed_metadata: settings.embed_metadata,
+                localized_metadata: settings.localized_metadata,
+                playlist: settings.playlist,
+                sub_langs: settings.sub_langs.clone(),
+                format_override: if settings.format_override.is_empty() {
+                    None
+                } else {
+                    Some(settings.format_override.clone())
+                },
+                extra_args: extra_args.clone(),
+                title_file: PathBuf::new(),
+                path_file: PathBuf::new(),
+                meta_file: PathBuf::new(),
+                thumb_file: PathBuf::new(),
+                has_node,
+            };
 
-                    let request = DownloadRequest {
-                        urls: vec![url.clone()],
-                        destination: dest_path.clone(),
-                        preset,
-                        cookies_file: cookies_file.clone(),
-                        cookies_browser: cookies_browser.clone(),
-                        use_aria2c: settings.use_aria2c,
-                        aria2c_connections: settings.aria2c_connections,
-                        sponsorblock: settings.sponsorblock,
-                        subtitles: settings.subtitles,
-                        thumbnail: settings.thumbnail,
-                        embed_metadata: settings.embed_metadata,
-                        localized_metadata: settings.localized_metadata,
-                        playlist: settings.playlist,
-                        sub_langs: settings.sub_langs.clone(),
-                        format_override: if settings.format_override.is_empty() {
-                            None
-                        } else {
-                            Some(settings.format_override.clone())
-                        },
-                        extra_args: extra_args.clone(),
-                        title_file,
-                        path_file,
-                        meta_file,
-                        thumb_file,
-                        has_node,
-                    };
-                    PendingJob {
-                        id,
-                        url,
-                        request,
-                        pgid: Arc::new(Mutex::new(None)),
-                        stop: Arc::new(Mutex::new(None)),
-                        mode: preset.label().to_string(),
-                        destination: settings.destination.clone(),
-                    }
-                };
+            let mut expand_urls = Vec::new();
+            let mut direct_urls = Vec::new();
+            for url in urls {
+                if ytdlp::should_expand_playlist(&url, settings.playlist) {
+                    expand_urls.push(url);
+                } else {
+                    direct_urls.push(url);
+                }
+            }
+
+            for url in direct_urls {
+                let job = new_pending_job(
+                    &state_c,
+                    url,
+                    &template,
+                    preset,
+                    settings.destination.clone(),
+                );
                 register_job(
                     &ui_c,
                     &state_c,
@@ -3769,9 +3950,47 @@ fn build_ui(app: &gtk::Application) {
                     String::new(),
                 );
             }
+
+            if expand_urls.is_empty() {
+                pump_queue(&ui_c, &state_c);
+                ui_c.add_window.close();
+                ui_c.url_view.buffer().set_text("");
+                return;
+            }
+
+            {
+                let mut st = state_c.borrow_mut();
+                st.pending_expansions += expand_urls.len();
+            }
+            ui_c.add_submit_btn.set_sensitive(false);
+            ui_c.add_submit_btn.set_label("Leyendo lista…");
             pump_queue(&ui_c, &state_c);
-            ui_c.add_window.close();
-            ui_c.url_view.buffer().set_text("");
+
+            for url in expand_urls {
+                let sender = state_c.borrow().sender.clone();
+                let settings_c = settings.clone();
+                let cookies_file_c = cookies_file.clone();
+                let cookies_browser_c = cookies_browser.clone();
+                let extra_c = extra_args.clone();
+                std::thread::spawn(move || {
+                    let result = ytdlp::extract_playlist(
+                        &url,
+                        cookies_file_c.as_deref(),
+                        cookies_browser_c.as_deref(),
+                        &extra_c,
+                        has_node,
+                    );
+                    let _ = sender.send(Event::Expanded {
+                        result,
+                        settings: settings_c,
+                        preset,
+                        cookies_file: cookies_file_c,
+                        cookies_browser: cookies_browser_c,
+                        extra_args: extra_c,
+                        has_node,
+                    });
+                });
+            }
         });
     }
 
@@ -3805,7 +4024,29 @@ fn build_ui(app: &gtk::Application) {
             let title = job.title.clone();
             let channel = job.channel.clone();
             let pending = PendingJob::from_persisted(job);
-            register_job(&ui, &state, pending, paused, title, channel);
+            if ytdlp::should_expand_playlist(&pending.url, pending.request.playlist) {
+                let sender = state.borrow().sender.clone();
+                let template = pending.clone();
+                let url = pending.url.clone();
+                std::thread::spawn(move || {
+                    let result = ytdlp::extract_playlist(
+                        &url,
+                        template.request.cookies_file.as_deref(),
+                        template.request.cookies_browser.as_deref(),
+                        &template.request.extra_args,
+                        template.request.has_node,
+                    );
+                    let _ = sender.send(Event::RestoredPlaylist {
+                        template,
+                        paused,
+                        title,
+                        channel,
+                        result,
+                    });
+                });
+            } else {
+                register_job(&ui, &state, pending, paused, title, channel);
+            }
         }
         pump_queue(&ui, &state);
     }
