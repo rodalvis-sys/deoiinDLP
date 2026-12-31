@@ -4376,11 +4376,32 @@ fn build_ui(app: &gtk::Application) {
                 st.next_id = persisted.next_id;
             }
         }
+        let base_destination = state.borrow().settings.destination.clone();
+        let mut legacy_groups: HashMap<String, (u64, String)> = HashMap::new();
         for job in persisted.jobs {
             let paused = job.paused;
             let title = job.title.clone();
             let channel = job.channel.clone();
-            let pending = PendingJob::from_persisted(job);
+            let mut pending = PendingJob::from_persisted(job);
+            if pending.group_id == 0
+                && !pending.destination.trim().is_empty()
+                && pending.destination != base_destination
+            {
+                let destination = pending.destination.clone();
+                let (group_id, group_title) =
+                    legacy_groups.entry(destination.clone()).or_insert_with(|| {
+                        let title = PathBuf::from(&destination)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| "Lista de reproducción".to_string());
+                        let mut st = state.borrow_mut();
+                        st.next_group_id += 1;
+                        (st.next_group_id, title)
+                    });
+                pending.group_id = *group_id;
+                pending.group_title = group_title.clone();
+            }
             if ytdlp::should_expand_playlist(&pending.url, pending.request.playlist) {
                 let sender = state.borrow().sender.clone();
                 let template = pending.clone();
