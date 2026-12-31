@@ -31,6 +31,7 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 - **Metadatos y subtítulos por defecto**:
   - Incrusta título, autor, descripción y fecha en el archivo.
   - Obtiene la miniatura antes de empezar la descarga para mostrarla en las descargas y el historial, y la incrusta en el archivo.
+  - **Metadatos en español de YouTube**: si existe título o miniatura localizados en español, los usa en el nombre del archivo, los metadatos incrustados, la miniatura y el historial; si no existen, usa los datos originales. Se puede desactivar en las opciones avanzadas.
   - Descarga e incrusta subtítulos en español e inglés (manuales y automáticos) si existen. Los idiomas se pueden cambiar.
 - **Galletas (cookies)**:
   - Desde un archivo `cookies.txt` en formato Netscape.
@@ -116,7 +117,7 @@ Los artefactos y las firmas se guardan en `dist/`. El script de la AppImage desc
 
 1. En la pestaña **Descargar**, pulsa **Añadir descarga**.
 2. Pega uno o varios enlaces, elige la carpeta de destino y el formato (video o audio).
-3. Opcionalmente, en **Opciones avanzadas** ajusta subtítulos, miniatura, metadatos, SponsorBlock, aria2c, descargas simultáneas o argumentos de `yt-dlp`.
+3. Opcionalmente, en **Opciones avanzadas** ajusta subtítulos, miniatura, metadatos, el uso de título y miniatura en español de YouTube, SponsorBlock, aria2c, descargas simultáneas o argumentos de `yt-dlp`.
 4. Si el sitio pide iniciar sesión, configura las cookies en la pestaña **Galletas**.
 5. Pulsa **Descargar** en la ventana de añadir descarga. La ventana se cierra y la descarga aparece en la lista de la pestaña **Descargar**.
 
@@ -128,6 +129,7 @@ El historial y la configuración se guardan en:
 ## Notas
 
 - deoiinDLP no reimplementa `yt-dlp`: lo invoca como proceso externo, por lo que hereda todos sus sitios y opciones compatibles.
+- Para YouTube, la localización al español se consulta a la búsqueda del sitio (solo en videos individuales) y se aplica con el título y la miniatura localizados cuando existen; si la consulta falla o el video no tiene esa localización, la descarga continúa con los datos originales.
 - Si la extracción de cookies del navegador falla, cierra el navegador e inténtalo de nuevo, o usa un archivo `cookies.txt`.
 - Los archivos JSON de cookies exportados por extensiones del navegador se convierten automáticamente al formato Netscape que requiere `yt-dlp`.
 - Las cookies de YouTube exportadas a mano pueden caducar o ser rotadas por el navegador; en ese caso vuelve a exportarlas o usa la opción de leerlas directamente del navegador.

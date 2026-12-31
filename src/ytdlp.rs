@@ -413,6 +413,10 @@ pub fn expanded_aria2c_path_env() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+fn default_localized_metadata() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub urls: Vec<String>,
@@ -435,10 +439,39 @@ pub struct DownloadRequest {
     pub meta_file: PathBuf,
     pub thumb_file: PathBuf,
     pub has_node: bool,
+    #[serde(default = "default_localized_metadata")]
+    pub localized_metadata: bool,
 }
 
 impl DownloadRequest {
+    fn push_connection_args(&self, args: &mut Vec<String>) {
+        if let Some(file) = &self.cookies_file {
+            args.push("--cookies".to_string());
+            args.push(file.to_string_lossy().to_string());
+        }
+        if let Some(browser) = &self.cookies_browser {
+            args.push("--cookies-from-browser".to_string());
+            args.push(browser.clone());
+        }
+        if self.has_node {
+            args.extend([
+                "--js-runtimes".to_string(),
+                "node".to_string(),
+                "--remote-components".to_string(),
+                "ejs:github".to_string(),
+            ]);
+        }
+    }
+
     pub fn build_args(&self) -> Vec<String> {
+        self.build_args_inner(None)
+    }
+
+    pub fn build_args_with_info(&self, info_json: &Path) -> Vec<String> {
+        self.build_args_inner(Some(info_json))
+    }
+
+    fn build_args_inner(&self, info_json: Option<&Path>) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
 
         args.extend([
@@ -476,23 +509,7 @@ impl DownloadRequest {
             args.push("--no-playlist".to_string());
         }
 
-        if let Some(file) = &self.cookies_file {
-            args.push("--cookies".to_string());
-            args.push(file.to_string_lossy().to_string());
-        }
-        if let Some(browser) = &self.cookies_browser {
-            args.push("--cookies-from-browser".to_string());
-            args.push(browser.clone());
-        }
-
-        if self.has_node {
-            args.extend([
-                "--js-runtimes".to_string(),
-                "node".to_string(),
-                "--remote-components".to_string(),
-                "ejs:github".to_string(),
-            ]);
-        }
+        self.push_connection_args(&mut args);
 
         args.extend(self.preset.args());
 
@@ -552,11 +569,24 @@ impl DownloadRequest {
         }
 
         args.extend(self.extra_args.iter().cloned());
-        args.extend(self.urls.iter().cloned());
+        if let Some(path) = info_json {
+            args.push("--load-info-json".to_string());
+            args.push(path.to_string_lossy().to_string());
+        } else {
+            args.extend(self.urls.iter().cloned());
+        }
         args
     }
 
     pub fn build_thumbnail_args(&self) -> Vec<String> {
+        self.build_thumbnail_args_inner(None)
+    }
+
+    pub fn build_thumbnail_args_with_info(&self, info_json: &Path) -> Vec<String> {
+        self.build_thumbnail_args_inner(Some(info_json))
+    }
+
+    fn build_thumbnail_args_inner(&self, info_json: Option<&Path>) -> Vec<String> {
         let mut args = vec![
             "--skip-download".to_string(),
             "--write-thumbnail".to_string(),
@@ -571,25 +601,254 @@ impl DownloadRequest {
         if !self.playlist {
             args.push("--no-playlist".to_string());
         }
-        if let Some(file) = &self.cookies_file {
-            args.push("--cookies".to_string());
-            args.push(file.to_string_lossy().to_string());
+        self.push_connection_args(&mut args);
+        if let Some(path) = info_json {
+            args.push("--load-info-json".to_string());
+            args.push(path.to_string_lossy().to_string());
+        } else {
+            args.extend(self.urls.iter().cloned());
         }
-        if let Some(browser) = &self.cookies_browser {
-            args.push("--cookies-from-browser".to_string());
-            args.push(browser.clone());
-        }
-        if self.has_node {
-            args.extend([
-                "--js-runtimes".to_string(),
-                "node".to_string(),
-                "--remote-components".to_string(),
-                "ejs:github".to_string(),
-            ]);
-        }
-        args.extend(self.urls.iter().cloned());
         args
     }
+
+    pub fn build_localization_search_args(&self, video_id: &str) -> Vec<String> {
+        let mut args = vec![
+            "-J".to_string(),
+            "--flat-playlist".to_string(),
+            "--skip-download".to_string(),
+            "--no-warnings".to_string(),
+            "--no-playlist".to_string(),
+        ];
+        self.push_connection_args(&mut args);
+        args.extend(self.extra_args.iter().cloned());
+        args.extend([
+            "--extractor-args".to_string(),
+            "youtube:lang=es".to_string(),
+            format!("ytsearch1:https://www.youtube.com/watch?v={video_id}"),
+        ]);
+        args
+    }
+
+    pub fn build_info_json_args(&self, url: &str) -> Vec<String> {
+        let mut args = vec![
+            "-J".to_string(),
+            "--no-warnings".to_string(),
+            "--no-playlist".to_string(),
+        ];
+        self.push_connection_args(&mut args);
+        args.extend(self.extra_args.iter().cloned());
+        args.push(url.to_string());
+        args
+    }
+}
+
+pub fn youtube_video_id(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let (host_raw, path_and_query) = rest.split_once('/').unwrap_or((rest, ""));
+    let host_lower = host_raw
+        .split(':')
+        .next()
+        .unwrap_or(host_raw)
+        .to_ascii_lowercase();
+    let host = host_lower
+        .strip_prefix("www.")
+        .or_else(|| host_lower.strip_prefix("m."))
+        .or_else(|| host_lower.strip_prefix("music."))
+        .unwrap_or(&host_lower);
+    let is_youtube = host == "youtu.be"
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com");
+    if !is_youtube {
+        return None;
+    }
+    if host == "youtu.be" {
+        let id = path_and_query.split(['/', '?', '#']).next().unwrap_or("");
+        return valid_video_id(id);
+    }
+    let path = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_query);
+    if path == "watch" {
+        return query_param(path_and_query, "v").and_then(|value| valid_video_id(&value));
+    }
+    for prefix in ["shorts/", "live/", "embed/", "v/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let id = rest.split('/').next().unwrap_or("");
+            return valid_video_id(id);
+        }
+    }
+    None
+}
+
+fn valid_video_id(id: &str) -> Option<String> {
+    if id.len() == 11
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    let query = query.split_once('?')?.1.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_localized_thumbnail_url(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or(url);
+    if path.contains("/vi_lc/") {
+        return true;
+    }
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file
+        .strip_suffix(".jpg")
+        .or_else(|| file.strip_suffix(".webp"))
+        .or_else(|| file.strip_suffix(".png"))
+        .unwrap_or(file);
+    if let Some((_, suffix)) = stem.rsplit_once('_') {
+        let suffix = suffix.to_ascii_lowercase();
+        return suffix == "es" || suffix.starts_with("es-") || suffix.starts_with("es_");
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalizedThumbnail {
+    pub url: String,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalizedSearchResult {
+    pub video_id: String,
+    pub title: String,
+    pub thumbnail: Option<LocalizedThumbnail>,
+}
+
+pub fn parse_localized_search(json: &str, expected_id: &str) -> Option<LocalizedSearchResult> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let entry = if value.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
+        value
+            .get("entries")?
+            .as_array()?
+            .iter()
+            .find(|entry| entry.get("id").and_then(|v| v.as_str()) == Some(expected_id))?
+    } else {
+        if value.get("id").and_then(|v| v.as_str()) != Some(expected_id) {
+            return None;
+        }
+        &value
+    };
+    let title = entry
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let mut best: Option<LocalizedThumbnail> = None;
+    if let Some(thumbnails) = entry.get("thumbnails").and_then(|v| v.as_array()) {
+        for thumb in thumbnails {
+            let Some(url) = thumb.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !is_localized_thumbnail_url(url) {
+                continue;
+            }
+            let width = thumb.get("width").and_then(|v| v.as_u64());
+            let height = thumb.get("height").and_then(|v| v.as_u64());
+            let better = match &best {
+                None => true,
+                Some(previous) => width.unwrap_or(0) > previous.width.unwrap_or(0),
+            };
+            if better {
+                best = Some(LocalizedThumbnail {
+                    url: url.to_string(),
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+    Some(LocalizedSearchResult {
+        video_id: expected_id.to_string(),
+        title,
+        thumbnail: best,
+    })
+}
+
+pub fn apply_localized_metadata(
+    info_json: &str,
+    localized: &LocalizedSearchResult,
+) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(info_json).ok()?;
+    if value.get("_type").and_then(|v| v.as_str()) == Some("playlist") {
+        return None;
+    }
+    if value.get("is_live").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let info_id = value.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if !info_id.is_empty() && info_id != localized.video_id {
+        return None;
+    }
+    let title = localized.title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let object = value.as_object_mut()?;
+    object.insert("title".to_string(), serde_json::Value::String(title.to_string()));
+    object.insert(
+        "fulltitle".to_string(),
+        serde_json::Value::String(title.to_string()),
+    );
+    if let Some(thumb) = &localized.thumbnail {
+        let mut thumb_obj = serde_json::Map::new();
+        thumb_obj.insert(
+            "url".to_string(),
+            serde_json::Value::String(thumb.url.clone()),
+        );
+        if let Some(width) = thumb.width {
+            thumb_obj.insert("width".to_string(), serde_json::Value::from(width));
+        }
+        if let Some(height) = thumb.height {
+            thumb_obj.insert("height".to_string(), serde_json::Value::from(height));
+        }
+        thumb_obj.insert("id".to_string(), serde_json::Value::String("es".to_string()));
+        thumb_obj.insert("preference".to_string(), serde_json::Value::from(100));
+        object.insert(
+            "thumbnail".to_string(),
+            serde_json::Value::String(thumb.url.clone()),
+        );
+        object.insert(
+            "thumbnails".to_string(),
+            serde_json::Value::Array(vec![serde_json::Value::Object(thumb_obj)]),
+        );
+    }
+    serde_json::to_string(&value).ok()
 }
 
 pub fn yt_dlp_version() -> Option<String> {
@@ -824,6 +1083,7 @@ mod tests {
             meta_file: PathBuf::from("/tmp/m"),
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: true,
+            localized_metadata: true,
         };
         let args = req.build_args();
         assert!(args.contains(&"--cookies".to_string()));
@@ -875,6 +1135,7 @@ mod tests {
             meta_file: PathBuf::from("/tmp/m"),
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
+            localized_metadata: false,
         };
         let args = req.build_args();
         assert!(args.contains(&"--ignore-errors".to_string()));
@@ -907,9 +1168,177 @@ mod tests {
             meta_file: PathBuf::from("/tmp/m"),
             thumb_file: PathBuf::from("/tmp/th"),
             has_node: false,
+            localized_metadata: false,
         };
         let args = req.build_args();
         assert!(!args.contains(&"--write-subs".to_string()));
         assert!(args.contains(&"--embed-metadata".to_string()));
+    }
+
+    fn test_request() -> DownloadRequest {
+        DownloadRequest {
+            urls: vec!["https://www.youtube.com/watch?v=qExxP4OKhfM".to_string()],
+            destination: PathBuf::from("/tmp"),
+            preset: Preset::BestMp4,
+            cookies_file: None,
+            cookies_browser: None,
+            use_aria2c: false,
+            aria2c_connections: 1,
+            sponsorblock: false,
+            subtitles: false,
+            thumbnail: true,
+            embed_metadata: true,
+            playlist: false,
+            sub_langs: "es".to_string(),
+            format_override: None,
+            extra_args: vec![],
+            title_file: PathBuf::from("/tmp/t"),
+            path_file: PathBuf::from("/tmp/p"),
+            meta_file: PathBuf::from("/tmp/m"),
+            thumb_file: PathBuf::from("/tmp/th"),
+            has_node: false,
+            localized_metadata: true,
+        }
+    }
+
+    #[test]
+    fn extracts_youtube_video_ids() {
+        assert_eq!(
+            youtube_video_id("https://www.youtube.com/watch?v=qExxP4OKhfM"),
+            Some("qExxP4OKhfM".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://youtu.be/qExxP4OKhfM?t=15"),
+            Some("qExxP4OKhfM".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://m.youtube.com/shorts/qExxP4OKhfM"),
+            Some("qExxP4OKhfM".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://music.youtube.com/watch?v=qExxP4OKhfM&list=RD"),
+            Some("qExxP4OKhfM".to_string())
+        );
+        assert_eq!(
+            youtube_video_id("https://youtube.com/live/qExxP4OKhfM?feature=share"),
+            Some("qExxP4OKhfM".to_string())
+        );
+        assert_eq!(youtube_video_id("https://vimeo.com/123"), None);
+        assert_eq!(
+            youtube_video_id("https://www.youtube.com/playlist?list=PL123"),
+            None
+        );
+        assert_eq!(youtube_video_id("https://www.youtube.com/watch?v=short"), None);
+    }
+
+    #[test]
+    fn detects_localized_thumbnails() {
+        assert!(is_localized_thumbnail_url(
+            "https://i.ytimg.com/vi_lc/qExxP4OKhfM/hq720_es-419.jpg?sqp=abc"
+        ));
+        assert!(is_localized_thumbnail_url(
+            "https://i.ytimg.com/vi/qExxP4OKhfM/maxresdefault_es.jpg"
+        ));
+        assert!(!is_localized_thumbnail_url(
+            "https://i.ytimg.com/vi/qExxP4OKhfM/maxresdefault.jpg"
+        ));
+        assert!(!is_localized_thumbnail_url(
+            "https://i.ytimg.com/vi/qExxP4OKhfM/hq720_pt.jpg"
+        ));
+    }
+
+    #[test]
+    fn parses_localized_search_result_and_picks_best_thumb() {
+        let json = r#"{
+            "_type": "playlist",
+            "entries": [{
+                "id": "qExxP4OKhfM",
+                "title": "Kamen Rider ZEZTZ: La Película - Misión de Despedida | Película - Gratis (Subtitulado)",
+                "thumbnails": [
+                    {"url": "https://i.ytimg.com/vi/qExxP4OKhfM/maxresdefault.jpg", "width": 1280, "height": 720},
+                    {"url": "https://i.ytimg.com/vi_lc/qExxP4OKhfM/hq720_es-419.jpg?sqp=small", "width": 360, "height": 202},
+                    {"url": "https://i.ytimg.com/vi_lc/qExxP4OKhfM/hq720_es-419.jpg?sqp=large", "width": 720, "height": 404}
+                ]
+            }]
+        }"#;
+        let parsed = parse_localized_search(json, "qExxP4OKhfM").unwrap();
+        assert_eq!(parsed.title, "Kamen Rider ZEZTZ: La Película - Misión de Despedida | Película - Gratis (Subtitulado)");
+        let thumb = parsed.thumbnail.unwrap();
+        assert_eq!(thumb.url, "https://i.ytimg.com/vi_lc/qExxP4OKhfM/hq720_es-419.jpg?sqp=large");
+        assert_eq!(thumb.width, Some(720));
+        assert!(parse_localized_search(json, "dQw4w9WgXcQ").is_none());
+    }
+
+    #[test]
+    fn applies_localized_metadata_over_info_json() {
+        let info = r#"{
+            "id": "qExxP4OKhfM",
+            "title": "Kamen Rider ZEZTZ: O Filme - Missão de Adeus | Filme Completo",
+            "fulltitle": "Kamen Rider ZEZTZ: O Filme - Missão de Adeus | Filme Completo",
+            "thumbnail": "https://i.ytimg.com/vi/qExxP4OKhfM/maxresdefault.jpg",
+            "thumbnails": [{"url": "https://i.ytimg.com/vi/qExxP4OKhfM/maxresdefault.jpg", "width": 1280, "height": 720}],
+            "formats": []
+        }"#;
+        let localized = LocalizedSearchResult {
+            video_id: "qExxP4OKhfM".to_string(),
+            title: "Kamen Rider ZEZTZ: La Película - Misión de Despedida | Película - Gratis (Subtitulado)".to_string(),
+            thumbnail: Some(LocalizedThumbnail {
+                url: "https://i.ytimg.com/vi_lc/qExxP4OKhfM/hq720_es-419.jpg?sqp=abc".to_string(),
+                width: Some(720),
+                height: Some(404),
+            }),
+        };
+        let patched = apply_localized_metadata(info, &localized).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(value["title"], localized.title);
+        assert_eq!(value["fulltitle"], localized.title);
+        assert_eq!(
+            value["thumbnail"],
+            "https://i.ytimg.com/vi_lc/qExxP4OKhfM/hq720_es-419.jpg?sqp=abc"
+        );
+        assert_eq!(value["thumbnails"].as_array().unwrap().len(), 1);
+        assert_eq!(value["thumbnails"][0]["width"], 720);
+    }
+
+    #[test]
+    fn keeps_original_thumbnail_when_not_localized() {
+        let info = r#"{"id": "qExxP4OKhfM", "title": "Original", "thumbnail": "https://i.ytimg.com/vi/qExxP4OKhfM/hq720.jpg", "thumbnails": [{"url": "https://i.ytimg.com/vi/qExxP4OKhfM/hq720.jpg"}]}"#;
+        let localized = LocalizedSearchResult {
+            video_id: "qExxP4OKhfM".to_string(),
+            title: "Título en español".to_string(),
+            thumbnail: None,
+        };
+        let patched = apply_localized_metadata(info, &localized).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&patched).unwrap();
+        assert_eq!(value["title"], "Título en español");
+        assert_eq!(value["thumbnail"], "https://i.ytimg.com/vi/qExxP4OKhfM/hq720.jpg");
+        assert_eq!(value["thumbnails"][0]["url"], "https://i.ytimg.com/vi/qExxP4OKhfM/hq720.jpg");
+    }
+
+    #[test]
+    fn builds_localization_commands() {
+        let req = test_request();
+        let search = req.build_localization_search_args("qExxP4OKhfM");
+        assert!(search.contains(&"--extractor-args".to_string()));
+        assert!(search.contains(&"youtube:lang=es".to_string()));
+        assert_eq!(
+            search.last(),
+            Some(&"ytsearch1:https://www.youtube.com/watch?v=qExxP4OKhfM".to_string())
+        );
+        let info = req.build_info_json_args("https://www.youtube.com/watch?v=qExxP4OKhfM");
+        assert!(info.contains(&"-J".to_string()));
+        assert_eq!(
+            info.last(),
+            Some(&"https://www.youtube.com/watch?v=qExxP4OKhfM".to_string())
+        );
+        let args = req.build_args_with_info(Path::new("/tmp/info.json"));
+        assert!(args.contains(&"--load-info-json".to_string()));
+        assert!(args.contains(&"/tmp/info.json".to_string()));
+        assert!(!args.contains(&"https://www.youtube.com/watch?v=qExxP4OKhfM".to_string()));
+        let thumb_args = req.build_thumbnail_args_with_info(Path::new("/tmp/info.json"));
+        assert!(thumb_args.contains(&"--skip-download".to_string()));
+        assert!(thumb_args.contains(&"--load-info-json".to_string()));
+        assert!(thumb_args.contains(&"/tmp/info.json".to_string()));
+        assert!(!thumb_args.contains(&"https://www.youtube.com/watch?v=qExxP4OKhfM".to_string()));
     }
 }

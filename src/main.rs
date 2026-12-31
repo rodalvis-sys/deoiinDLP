@@ -282,6 +282,7 @@ struct Settings {
     subtitles: bool,
     thumbnail: bool,
     embed_metadata: bool,
+    localized_metadata: bool,
     playlist: bool,
     sub_langs: String,
     format_override: String,
@@ -308,6 +309,7 @@ impl Default for Settings {
             subtitles: true,
             thumbnail: true,
             embed_metadata: true,
+            localized_metadata: true,
             playlist: false,
             sub_langs: "es.*,en.*".to_string(),
             format_override: String::new(),
@@ -497,6 +499,7 @@ struct Ui {
     subs_check: gtk::CheckButton,
     thumb_check: gtk::CheckButton,
     meta_check: gtk::CheckButton,
+    localized_check: gtk::CheckButton,
     playlist_check: gtk::CheckButton,
     sublangs_entry: gtk::Entry,
     extra_entry: gtk::Entry,
@@ -864,6 +867,7 @@ fn collect_settings(ui: &Ui) -> Settings {
         subtitles: ui.subs_check.is_active(),
         thumbnail: ui.thumb_check.is_active(),
         embed_metadata: ui.meta_check.is_active(),
+        localized_metadata: ui.localized_check.is_active(),
         playlist: ui.playlist_check.is_active(),
         sub_langs: ui.sublangs_entry.text().trim().to_string(),
         format_override: ui.format_entry.text().trim().to_string(),
@@ -1037,6 +1041,39 @@ fn clear_child(job: &PendingJob) {
     }
 }
 
+fn localized_info_path(request: &DownloadRequest) -> PathBuf {
+    request.title_file.with_extension("info.json")
+}
+
+fn run_ytdlp_capture(job: &PendingJob, args: &[String]) -> Result<String, String> {
+    let mut cmd = Command::new(ytdlp::resolve_yt_dlp());
+    cmd.args(args);
+    if let Some(path_env) = expanded_aria2c_path_env() {
+        cmd.env("PATH", path_env);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("No se pudo ejecutar yt-dlp: {err}"))?;
+    register_child(job, child.id() as i32);
+    let output = child.wait_with_output();
+    clear_child(job);
+    let output = output.map_err(|err| format!("Error esperando a yt-dlp: {err}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(6).collect();
+        return Err(tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+    }
+    String::from_utf8(output.stdout).map_err(|err| err.to_string())
+}
+
 fn spawn_download(job: PendingJob, sender: Sender<Event>) {
     std::thread::spawn(move || {
         let _ = std::fs::remove_file(&job.request.title_file);
@@ -1045,6 +1082,59 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
 
         if let Some(reason) = current_stop(&job) {
             clear_child(&job);
+            match reason {
+                StopReason::Pause => {
+                    let _ = sender.send(Event::Paused { job });
+                }
+                StopReason::Cancel => {
+                    emit_cancelled(&sender, &job, job.url.clone(), String::new());
+                }
+            }
+            return;
+        }
+
+        let info_path = localized_info_path(&job.request);
+        let _ = std::fs::remove_file(&info_path);
+        let mut localized_info: Option<PathBuf> = None;
+        if job.request.localized_metadata {
+            let is_playlist_link =
+                job.request.playlist && job.url.to_ascii_lowercase().contains("list=");
+            if !is_playlist_link {
+                if let Some(video_id) = ytdlp::youtube_video_id(&job.url) {
+                    let _ = sender.send(Event::Status {
+                        id: job.id,
+                        text: "Buscando título y miniatura en español…".to_string(),
+                    });
+                    let search_args = job.request.build_localization_search_args(&video_id);
+                    let search_json = run_ytdlp_capture(&job, &search_args).ok();
+                    if current_stop(&job).is_none() {
+                        if let Some(search_json) = search_json {
+                            if let Some(localized) =
+                                ytdlp::parse_localized_search(&search_json, &video_id)
+                            {
+                                let info_args = job.request.build_info_json_args(&job.url);
+                                let info_json = run_ytdlp_capture(&job, &info_args).ok();
+                                if current_stop(&job).is_none() {
+                                    if let Some(info_json) = info_json {
+                                        if let Some(patched) =
+                                            ytdlp::apply_localized_metadata(&info_json, &localized)
+                                        {
+                                            if std::fs::write(&info_path, patched).is_ok() {
+                                                localized_info = Some(info_path.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = current_stop(&job) {
+            clear_child(&job);
+            let _ = std::fs::remove_file(&info_path);
             match reason {
                 StopReason::Pause => {
                     let _ = sender.send(Event::Paused { job });
@@ -1069,7 +1159,10 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                 id: job.id,
                 text: "Obteniendo miniatura…".to_string(),
             });
-            let thumb_args = job.request.build_thumbnail_args();
+            let thumb_args = match &localized_info {
+                Some(path) => job.request.build_thumbnail_args_with_info(path),
+                None => job.request.build_thumbnail_args(),
+            };
             let mut thumb_cmd = Command::new(ytdlp::resolve_yt_dlp());
             thumb_cmd.args(&thumb_args);
             if let Some(path_env) = expanded_aria2c_path_env() {
@@ -1090,6 +1183,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                 clear_child(&job);
                 let interrupted = status.as_ref().map(|s| s.code().is_none()).unwrap_or(false);
                 if interrupted {
+                    let _ = std::fs::remove_file(&info_path);
                     match current_stop(&job) {
                         Some(StopReason::Pause) => {
                             let _ = sender.send(Event::Paused { job });
@@ -1108,6 +1202,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
 
         if let Some(reason) = current_stop(&job) {
             clear_child(&job);
+            let _ = std::fs::remove_file(&info_path);
             match reason {
                 StopReason::Pause => {
                     let _ = sender.send(Event::Paused { job });
@@ -1131,7 +1226,10 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
             text: "Iniciando descarga…".to_string(),
         });
 
-        let args = job.request.build_args();
+        let args = match &localized_info {
+            Some(path) => job.request.build_args_with_info(path),
+            None => job.request.build_args(),
+        };
         let mut cmd = Command::new(ytdlp::resolve_yt_dlp());
         cmd.args(&args);
         if let Some(path_env) = expanded_aria2c_path_env() {
@@ -1149,6 +1247,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
+                let _ = std::fs::remove_file(&info_path);
                 let _ = sender.send(Event::Finished {
                     id: job.id,
                     url: job.url.clone(),
@@ -1255,6 +1354,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
                 let _ = std::fs::remove_file(&job.request.title_file);
                 let _ = std::fs::remove_file(&job.request.path_file);
                 let _ = std::fs::remove_file(&job.request.meta_file);
+                let _ = std::fs::remove_file(&info_path);
                 match reason {
                     StopReason::Pause => {
                         let _ = sender.send(Event::Paused { job });
@@ -1272,6 +1372,7 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         let _ = std::fs::remove_file(&job.request.title_file);
         let _ = std::fs::remove_file(&job.request.path_file);
         let _ = std::fs::remove_file(&job.request.meta_file);
+        let _ = std::fs::remove_file(&info_path);
         if !thumb_path.is_file() && !filepath.trim().is_empty() {
             let _ = generate_thumbnail(std::path::Path::new(filepath.trim()), &thumb_path);
         }
@@ -2321,6 +2422,7 @@ struct UiBuilder {
     subs_check: Option<gtk::CheckButton>,
     thumb_check: Option<gtk::CheckButton>,
     meta_check: Option<gtk::CheckButton>,
+    localized_check: Option<gtk::CheckButton>,
     sponsor_check: Option<gtk::CheckButton>,
     playlist_check: Option<gtk::CheckButton>,
     sublangs_entry: Option<gtk::Entry>,
@@ -2893,6 +2995,11 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     let meta_check = gtk::CheckButton::with_label(
         "Incrustar metadatos del video (título, autor, descripción, fecha)",
     );
+    let localized_check =
+        gtk::CheckButton::with_label("Usar título y miniatura en español si YouTube los ofrece");
+    localized_check.set_tooltip_text(Some(
+        "Se aplica a videos de YouTube cuando existe una versión en español. Si no está disponible, se usan los datos originales.",
+    ));
     let sponsor_check =
         gtk::CheckButton::with_label("Eliminar segmentos patrocinados (SponsorBlock)");
     let playlist_check = gtk::CheckButton::with_label(
@@ -2947,14 +3054,15 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     opt_grid.attach(&sublangs_entry, 1, 1, 2, 1);
     opt_grid.attach(&thumb_check, 0, 2, 3, 1);
     opt_grid.attach(&meta_check, 0, 3, 3, 1);
-    opt_grid.attach(&sponsor_check, 0, 4, 3, 1);
-    opt_grid.attach(&playlist_check, 0, 5, 3, 1);
-    opt_grid.attach(&format_id_label, 0, 6, 1, 1);
-    opt_grid.attach(&format_entry, 1, 6, 2, 1);
-    opt_grid.attach(&aria_row, 0, 7, 3, 1);
-    opt_grid.attach(&concurrent_row, 0, 8, 3, 1);
-    opt_grid.attach(&extra_label, 0, 9, 1, 1);
-    opt_grid.attach(&extra_entry, 1, 9, 2, 1);
+    opt_grid.attach(&localized_check, 0, 4, 3, 1);
+    opt_grid.attach(&sponsor_check, 0, 5, 3, 1);
+    opt_grid.attach(&playlist_check, 0, 6, 3, 1);
+    opt_grid.attach(&format_id_label, 0, 7, 1, 1);
+    opt_grid.attach(&format_entry, 1, 7, 2, 1);
+    opt_grid.attach(&aria_row, 0, 8, 3, 1);
+    opt_grid.attach(&concurrent_row, 0, 9, 3, 1);
+    opt_grid.attach(&extra_label, 0, 10, 1, 1);
+    opt_grid.attach(&extra_entry, 1, 10, 2, 1);
 
     expander.set_child(Some(&opt_grid));
     expander_box.append(&expander);
@@ -2987,6 +3095,7 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.subs_check = Some(subs_check);
     ui_builder.thumb_check = Some(thumb_check);
     ui_builder.meta_check = Some(meta_check);
+    ui_builder.localized_check = Some(localized_check);
     ui_builder.sponsor_check = Some(sponsor_check);
     ui_builder.playlist_check = Some(playlist_check);
     ui_builder.sublangs_entry = Some(sublangs_entry);
@@ -3238,6 +3347,7 @@ fn build_ui(app: &gtk::Application) {
         subs_check: builder.subs_check.take().unwrap(),
         thumb_check: builder.thumb_check.take().unwrap(),
         meta_check: builder.meta_check.take().unwrap(),
+        localized_check: builder.localized_check.take().unwrap(),
         playlist_check: builder.playlist_check.take().unwrap(),
         sublangs_entry: builder.sublangs_entry.take().unwrap(),
         extra_entry: builder.extra_entry.take().unwrap(),
@@ -3282,6 +3392,7 @@ fn build_ui(app: &gtk::Application) {
     ui.subs_check.set_active(settings.subtitles);
     ui.thumb_check.set_active(settings.thumbnail);
     ui.meta_check.set_active(settings.embed_metadata);
+    ui.localized_check.set_active(settings.localized_metadata);
     ui.playlist_check.set_active(settings.playlist);
     ui.sublangs_entry.set_text(&settings.sub_langs);
     ui.extra_entry.set_text(&settings.extra_args);
@@ -3624,6 +3735,7 @@ fn build_ui(app: &gtk::Application) {
                         subtitles: settings.subtitles,
                         thumbnail: settings.thumbnail,
                         embed_metadata: settings.embed_metadata,
+                        localized_metadata: settings.localized_metadata,
                         playlist: settings.playlist,
                         sub_langs: settings.sub_langs.clone(),
                         format_override: if settings.format_override.is_empty() {
