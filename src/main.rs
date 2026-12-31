@@ -1,9 +1,11 @@
+mod cookies;
 mod history;
 mod requirements;
 mod ytdlp;
 
 use gtk::prelude::*;
 use gtk4 as gtk;
+use cookies::prepare_cookies_file;
 use history::{History, HistoryEntry};
 use requirements::{PackageManager, build_install_command, missing_tools};
 use serde::{Deserialize, Serialize};
@@ -876,6 +878,34 @@ fn compose_status(job: &JobUi) -> String {
     } else {
         format!("{} · {}", job.channel.trim(), job.status_text)
     }
+}
+
+fn summarize_error(error: &str) -> String {
+    let lower = error.to_lowercase();
+    if lower.contains("account cookies are no longer valid") {
+        return "Las cookies de YouTube ya no son válidas o fueron rotadas. Exporta cookies nuevas o usa las del navegador.".to_string();
+    }
+    if lower.contains("cookies file must be netscape") {
+        return "El archivo de cookies no tiene un formato válido. Usa un cookies.txt en formato Netscape o un JSON exportado por una extensión.".to_string();
+    }
+    if lower.contains("secretstorage") && lower.contains("not installed") {
+        return "Falta el módulo secretstorage en yt-dlp para leer las cookies del navegador (pipx inject yt-dlp secretstorage).".to_string();
+    }
+    let line = error
+        .lines()
+        .rev()
+        .find(|line| line.contains("ERROR:"))
+        .or_else(|| error.lines().next())
+        .unwrap_or("Fallo desconocido");
+    let cleaned = line
+        .split_once("ERROR:")
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or_else(|| line.trim());
+    let mut short: String = cleaned.chars().take(220).collect();
+    if cleaned.chars().count() > 220 {
+        short.push('…');
+    }
+    short
 }
 
 fn set_job_status(job: &mut JobUi, status: &str) {
@@ -2212,8 +2242,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
             } else if cancelled {
                 "Descarga cancelada por el usuario".to_string()
             } else {
-                let first = error.lines().next().unwrap_or("Fallo desconocido");
-                first.to_string()
+                summarize_error(&error)
             };
 
             if let Some(job_ui) = st.jobs.get_mut(&id) {
@@ -3118,7 +3147,7 @@ fn build_cookies_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     browser_card.append(&profile_entry);
 
     let note = muted_label(
-        "Si la extracción falla, cierra el navegador e inténtalo de nuevo, o usa un archivo cookies.txt. Firefox suele funcionar mejor con su perfil predeterminado. Los navegadores basados en Chromium pueden pedir la contraseña del llavero.",
+        "Usa una sola opción: si indicas un archivo, se usa en lugar del navegador. Se aceptan cookies.txt en formato Netscape y archivos JSON exportados por extensiones (se convierten automáticamente). Si la extracción del navegador falla, cierra el navegador e inténtalo de nuevo; en navegadores Chromium puede hacer falta el módulo secretstorage en yt-dlp (pipx inject yt-dlp secretstorage).",
     );
     note.set_margin_top(4);
     browser_card.append(&note);
@@ -3358,6 +3387,7 @@ fn build_ui(app: &gtk::Application) {
     // Cookie file chooser / clear.
     {
         let cookies_entry = ui.cookies_entry.clone();
+        let browser_dd = ui.browser_dd.clone();
         let window = ui.window.clone();
         builder
             .cookie_choose_btn
@@ -3368,16 +3398,19 @@ fn build_ui(app: &gtk::Application) {
                 dialog.set_title("Elegir archivo de cookies");
                 dialog.set_accept_label(Some("Abrir"));
                 let filter = gtk::FileFilter::new();
-                filter.set_name(Some("Archivos de texto (*.txt)"));
+                filter.set_name(Some("Archivos de cookies (*.txt, *.json)"));
                 filter.add_pattern("*.txt");
+                filter.add_pattern("*.json");
                 dialog.set_default_filter(Some(&filter));
                 let entry_c = cookies_entry.clone();
+                let browser_c = browser_dd.clone();
                 dialog.open(
                     Some(&window),
                     None::<&gtk::gio::Cancellable>,
                     move |result| {
                         if let Ok(file) = result {
                             if let Some(path) = file.path() {
+                                browser_c.set_selected(0);
                                 entry_c.set_text(&path.to_string_lossy());
                             }
                         }
@@ -3392,6 +3425,19 @@ fn build_ui(app: &gtk::Application) {
             .connect_clicked(move |_| {
                 cookies_entry.set_text("");
             });
+
+        let browser_dd = ui.browser_dd.clone();
+        ui.cookies_entry.connect_changed(move |entry| {
+            if !entry.text().trim().is_empty() {
+                browser_dd.set_selected(0);
+            }
+        });
+        let cookies_entry = ui.cookies_entry.clone();
+        ui.browser_dd.connect_selected_notify(move |dropdown| {
+            if dropdown.selected() != 0 {
+                cookies_entry.set_text("");
+            }
+        });
     }
 
     // History search, refresh and clear.
@@ -3529,8 +3575,25 @@ fn build_ui(app: &gtk::Application) {
             }
 
             let preset = Preset::from_index(settings.preset_index);
-            let cookies_file = cookies_file_value(&settings);
-            let cookies_browser = cookies_browser_value(&settings);
+            let cookies_file = match cookies_file_value(&settings) {
+                Some(path) => match prepare_cookies_file(&path) {
+                    Ok(prepared) => Some(prepared),
+                    Err(err) => {
+                        show_error(
+                            &ui_c.add_window,
+                            "No se pudo usar el archivo de cookies",
+                            &err,
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let cookies_browser = if cookies_file.is_some() {
+                None
+            } else {
+                cookies_browser_value(&settings)
+            };
             let extra_args = split_extra_args(&settings.extra_args);
             let has_node = command_exists("node");
 

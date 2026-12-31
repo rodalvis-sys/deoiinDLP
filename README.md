@@ -52,6 +52,12 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 
 Si falta alguna herramienta, la barra lateral muestra el botón **Instalar requisitos**, que instala los paquetes con el gestor del sistema (`apt-get`, `dnf`, `pacman` o `zypper`) pidiendo permisos con `pkexec`.
 
+Para extraer cookies de navegadores basados en Chromium (Brave, Chrome, Chromium, etc.) en Linux, `yt-dlp` necesita el módulo `secretstorage`. Si `yt-dlp` está instalado con `pipx`:
+
+```bash
+pipx inject yt-dlp secretstorage
+```
+
 ## Instalación
 
 ### Paquete .deb (Ubuntu/Debian y derivados)
@@ -123,4 +129,6 @@ El historial y la configuración se guardan en:
 
 - deoiinDLP no reimplementa `yt-dlp`: lo invoca como proceso externo, por lo que hereda todos sus sitios y opciones compatibles.
 - Si la extracción de cookies del navegador falla, cierra el navegador e inténtalo de nuevo, o usa un archivo `cookies.txt`.
+- Los archivos JSON de cookies exportados por extensiones del navegador se convierten automáticamente al formato Netscape que requiere `yt-dlp`.
+- Las cookies de YouTube exportadas a mano pueden caducar o ser rotadas por el navegador; en ese caso vuelve a exportarlas o usa la opción de leerlas directamente del navegador.
 - Si un subtítulo no está disponible o el sitio limita su descarga, la descarga del video continúa y se incrustan los subtítulos que sí se hayan obtenido.
