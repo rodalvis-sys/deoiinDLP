@@ -1,7 +1,36 @@
 use crate::ytdlp::command_exists;
 use std::process::{Command, Stdio};
 
-pub const ALL_TOOLS: [&str; 4] = ["yt-dlp", "ffmpeg", "node", "aria2c"];
+pub const ALL_TOOLS: [&str; 5] = ["yt-dlp", "ffmpeg", "ffprobe", "node", "aria2c"];
+
+pub fn module_dist_name(module: &str) -> Option<&'static str> {
+    match module {
+        "mutagen" => Some("mutagen"),
+        "secretstorage" => Some("secretstorage"),
+        "certifi" => Some("certifi"),
+        "websockets" => Some("websockets"),
+        "brotli" => Some("brotli"),
+        "Cryptodome" => Some("pycryptodomex"),
+        "requests" => Some("requests"),
+        "urllib3" => Some("urllib3"),
+        "yt_dlp_ejs" => Some("yt-dlp-ejs"),
+        _ => None,
+    }
+}
+
+pub fn module_system_package(module: &str) -> Option<&'static str> {
+    match module {
+        "mutagen" => Some("python3-mutagen"),
+        "secretstorage" => Some("python3-secretstorage"),
+        "certifi" => Some("python3-certifi"),
+        "websockets" => Some("python3-websockets"),
+        "brotli" => Some("python3-brotli"),
+        "Cryptodome" => Some("python3-pycryptodome"),
+        "requests" => Some("python3-requests"),
+        "urllib3" => Some("python3-urllib3"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageManager {
@@ -37,9 +66,21 @@ impl PackageManager {
         match tool {
             "yt-dlp" => Some("yt-dlp"),
             "ffmpeg" => Some("ffmpeg"),
+            "ffprobe" => Some("ffmpeg"),
             "node" => Some("nodejs"),
             "aria2c" => Some("aria2"),
-            _ => None,
+            module if matches!(self, Self::Pacman) => match module {
+                "mutagen" => Some("python-mutagen"),
+                "secretstorage" => Some("python-secretstorage"),
+                "certifi" => Some("python-certifi"),
+                "websockets" => Some("python-websockets"),
+                "brotli" => Some("python-brotli"),
+                "Cryptodome" => Some("python-pycryptodome"),
+                "requests" => Some("python-requests"),
+                "urllib3" => Some("python-urllib3"),
+                _ => None,
+            },
+            module => module_system_package(module),
         }
     }
 
@@ -78,7 +119,7 @@ pub fn build_install_command(
     }
 
     let package_list = packages.join(" ");
-    let (program, args): (&str, Vec<String>) = match manager {
+    let (program, mut args): (&str, Vec<String>) = match manager {
         PackageManager::Apt => (
             "sh",
             vec![
@@ -90,26 +131,29 @@ pub fn build_install_command(
         ),
         PackageManager::Dnf => (
             "dnf",
-            vec!["install".to_string(), "-y".to_string(), package_list],
+            ["install", "-y"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         ),
         PackageManager::Pacman => (
             "pacman",
-            vec![
-                "-S".to_string(),
-                "--needed".to_string(),
-                "--noconfirm".to_string(),
-                package_list,
-            ],
+            ["-S", "--needed", "--noconfirm"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         ),
         PackageManager::Zypper => (
             "zypper",
-            vec![
-                "--non-interactive".to_string(),
-                "install".to_string(),
-                package_list,
-            ],
+            ["--non-interactive", "install"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         ),
     };
+    if manager != PackageManager::Apt {
+        args.extend(packages.iter().cloned());
+    }
 
     let mut command = if privileged {
         let mut cmd = Command::new("pkexec");
@@ -128,22 +172,93 @@ pub fn build_install_command(
     Ok(command)
 }
 
+pub fn build_pipx_inject_command(modules: &[&str]) -> Result<Command, String> {
+    if modules.is_empty() {
+        return Err("No hay módulos Python que instalar.".to_string());
+    }
+    if !command_exists("pipx") {
+        return Err(
+            "No se encontró pipx para instalar los módulos de yt-dlp. Instala pipx o usa el yt-dlp del sistema con los paquetes python3-mutagen y python3-secretstorage.".to_string(),
+        );
+    }
+    let mut dists: Vec<&'static str> = Vec::new();
+    for module in modules {
+        let dist = module_dist_name(module)
+            .ok_or_else(|| format!("No se conoce el paquete Python para el módulo {module}."))?;
+        if !dists.contains(&dist) {
+            dists.push(dist);
+        }
+    }
+    let mut cmd = Command::new("pipx");
+    cmd.arg("inject").arg("yt-dlp").args(dists);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn maps_tools_to_packages_without_duplicates() {
-        let packages = PackageManager::Apt.packages_for(&["yt-dlp", "ffmpeg", "node", "aria2c"]);
+        let packages = PackageManager::Apt
+            .packages_for(&["yt-dlp", "ffmpeg", "ffprobe", "node", "aria2c"]);
         assert_eq!(packages, vec!["yt-dlp", "ffmpeg", "nodejs", "aria2"]);
         let duplicate = PackageManager::Dnf.packages_for(&["ffmpeg", "ffmpeg"]);
         assert_eq!(duplicate, vec!["ffmpeg"]);
+        let modules = PackageManager::Apt
+            .packages_for(&["mutagen", "secretstorage", "Cryptodome", "yt_dlp_ejs"]);
+        assert_eq!(
+            modules,
+            vec![
+                "python3-mutagen",
+                "python3-secretstorage",
+                "python3-pycryptodome"
+            ]
+        );
     }
 
     #[test]
     fn lists_missing_tools_in_stable_order() {
-        let missing = missing_tools(|tool| tool == "ffmpeg");
+        let missing = missing_tools(|tool| tool == "ffmpeg" || tool == "ffprobe");
         assert_eq!(missing, vec!["yt-dlp", "node", "aria2c"]);
+    }
+
+    #[test]
+    fn passes_each_package_as_a_separate_argument() {
+        let packages = vec!["yt-dlp".to_string(), "ffmpeg".to_string()];
+        for manager in [
+            PackageManager::Dnf,
+            PackageManager::Pacman,
+            PackageManager::Zypper,
+        ] {
+            let cmd = build_install_command(manager, &packages, false).unwrap();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            assert!(args.contains(&"yt-dlp".to_string()), "{args:?}");
+            assert!(args.contains(&"ffmpeg".to_string()), "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "yt-dlp ffmpeg"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn builds_pipx_inject_command_for_modules() {
+        if !command_exists("pipx") {
+            return;
+        }
+        let cmd = build_pipx_inject_command(&["mutagen", "Cryptodome"]).unwrap();
+        assert_eq!(cmd.get_program(), "pipx");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["inject", "yt-dlp", "mutagen", "pycryptodomex"]);
+        assert!(build_pipx_inject_command(&["desconocido"]).is_err());
+        assert!(build_pipx_inject_command(&[]).is_err());
     }
 
     #[test]

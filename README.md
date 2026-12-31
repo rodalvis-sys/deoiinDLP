@@ -47,25 +47,34 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 
 ## Requisitos
 
-- `yt-dlp` en el `PATH`, `~/.local/bin` o `/usr/bin`.
-- `ffmpeg`.
-- `node` (recomendado) para resolver los retos JavaScript de YouTube.
-- GTK 4.10 o superior y SQLite 3.
+- `yt-dlp` en el `PATH`, `~/.local/bin` o `/usr/bin`, con un Python que tenga sus módulos de posprocesado y red:
+  - `mutagen`: obligatorio para incrustar miniatura y metadatos en audio (Opus, MP3, FLAC, etc.).
+  - `secretstorage`: necesario para leer cookies de navegadores Chromium en Linux.
+  - Extras recomendados de `yt-dlp`: `certifi`, `websockets`, `brotli`, `pycryptodomex`, `requests`, `urllib3` y `yt-dlp-ejs`.
+- `ffmpeg` y `ffprobe` (ambos suelen venir en el paquete `ffmpeg`).
+- `node` 22 o superior para resolver los retos JavaScript de YouTube. La app comprueba la versión y, si es antigua, omite las opciones que no se puedan usar.
+- GTK 4.10 o superior, SQLite 3 y glibc compatible con el binario (Ubuntu 24.04+ / Debian 13+ para el `.deb` actual).
 - Opcional: `aria2c` (la AppImage y el .deb ya lo incluyen).
+- Para la instalación automática: `pkexec` (polkit) y `xdg-utils`.
 
-Si falta alguna herramienta, la barra lateral muestra el botón **Instalar requisitos**, que instala los paquetes con el gestor del sistema (`apt-get`, `dnf`, `pacman` o `zypper`) pidiendo permisos con `pkexec`.
+La barra lateral muestra el estado real de `yt-dlp` (versión y origen: pipx, sistema o autocontenido), `ffmpeg`, `ffprobe`, `node`, `aria2c` y los módulos Python. Si falta algo, aparece **Instalar requisitos**:
 
-Para extraer cookies de navegadores basados en Chromium (Brave, Chrome, Chromium, etc.) en Linux, `yt-dlp` necesita el módulo `secretstorage`. Si `yt-dlp` está instalado con `pipx`:
+- Si `yt-dlp` viene de `pipx`, los módulos se instalan con `pipx inject yt-dlp ...` en su entorno y las herramientas con el gestor del sistema.
+- Si `yt-dlp` es del sistema, los módulos se instalan como paquetes (`python3-mutagen`, `python3-secretstorage`, etc.) con `apt-get`, `dnf`, `pacman` o `zypper` y permisos de `pkexec`.
 
-```bash
-pipx inject yt-dlp secretstorage
-```
-
-Para incrustar miniatura y metadatos en formatos de audio (Opus, MP3, FLAC, etc.), `yt-dlp` necesita el módulo `mutagen`. Si aparece un error como `Postprocessing: module mutagen was not found`, instálalo en el mismo entorno de `yt-dlp`:
+La instalación recomendada de `yt-dlp` con todas sus dependencias es:
 
 ```bash
-pipx inject yt-dlp mutagen
+pipx install "yt-dlp[default,secretstorage]"
 ```
+
+Si ya estaba instalado, se pueden añadir los módulos que falten:
+
+```bash
+pipx inject yt-dlp mutagen secretstorage certifi websockets brotli pycryptodomex requests urllib3 yt-dlp-ejs
+```
+
+En instalaciones del sistema, los paquetes equivalentes de Ubuntu/Debian son `python3-mutagen` y `python3-secretstorage` (el paquete `yt-dlp` ya arrastra la mayoría de los extras).
 
 ## Instalación
 
@@ -77,6 +86,8 @@ sudo apt install ./deoiindlp_0.1.0_amd64.deb
 
 Luego abre **deoiinDLP** desde el menú de aplicaciones o ejecuta `deoiindlp`.
 
+El paquete declara `ffmpeg`, `yt-dlp`, `python3-mutagen`, `python3-secretstorage`, `xdg-utils`, `ca-certificates`, `libgtk-4-1 (>= 4.10)`, `libsqlite3-0` y `libc6 (>= 2.39)`; `nodejs` y `aria2` quedan como recomendados. Por el requisito de glibc y GTK, está pensado para Ubuntu 24.04+ o Debian 13+.
+
 ### AppImage
 
 ```bash
@@ -84,7 +95,7 @@ chmod +x deoiinDLP-0.1.0-x86_64.AppImage
 ./deoiinDLP-0.1.0-x86_64.AppImage
 ```
 
-La AppImage usa las bibliotecas de GTK4 y SQLite del sistema e incluye su propio `aria2c`.
+La AppImage incluye su propio `aria2c` y `libsqlite3`, pero sigue usando las bibliotecas del sistema GTK 4.10+ y glibc, además de `yt-dlp`, `ffmpeg`, `ffprobe`, `node` 22+ y el Python con sus módulos. Al arrancar comprueba si faltan bibliotecas compartidas y lo avisa antes de fallar. La barra lateral y el botón **Instalar requisitos** diagnostican las herramientas y módulos Python que falten.
 
 ### Desde el código fuente
 
@@ -119,7 +130,7 @@ gpg --verify deoiinDLP-0.1.0-x86_64.AppImage.asc deoiinDLP-0.1.0-x86_64.AppImage
 ./packaging/sign-release.sh
 ```
 
-Los artefactos y las firmas se guardan en `dist/`. El script de la AppImage descarga `appimagetool` automáticamente si no lo encuentra.
+Los artefactos y las firmas se guardan en `dist/`. Los scripts verifican con `ldd` que el binario y el `aria2c` empaquetado no tengan bibliotecas sin resolver. El script de la AppImage descarga `appimagetool` automáticamente si no lo encuentra. Herramientas de compilación: `cargo`, `dpkg-deb`, `gpg`, `sha256sum`, `curl` y `appimagetool`.
 
 ## Uso
 

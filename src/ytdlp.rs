@@ -1,6 +1,55 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+pub const REQUIRED_PYTHON_MODULES: [&str; 2] = ["mutagen", "secretstorage"];
+pub const EXTRA_PYTHON_MODULES: [&str; 7] = [
+    "certifi",
+    "websockets",
+    "brotli",
+    "Cryptodome",
+    "requests",
+    "urllib3",
+    "yt_dlp_ejs",
+];
+const PYTHON_MODULES: [&str; 9] = [
+    "mutagen",
+    "secretstorage",
+    "certifi",
+    "websockets",
+    "brotli",
+    "Cryptodome",
+    "requests",
+    "urllib3",
+    "yt_dlp_ejs",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YtDlpOrigin {
+    Pipx,
+    System,
+    Standalone,
+    Unknown,
+}
+
+impl YtDlpOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pipx => "pipx",
+            Self::System => "sistema",
+            Self::Standalone => "autocontenido",
+            Self::Unknown => "desconocido",
+        }
+    }
+
+    pub fn is_pipx(self) -> bool {
+        matches!(self, Self::Pipx)
+    }
+}
 
 pub const BROWSER_LABELS: &[&str] = &[
     "Ninguno",
@@ -389,6 +438,230 @@ pub fn resolve_aria2c() -> Option<PathBuf> {
     candidates.into_iter().find(|p| is_executable(p))
 }
 
+pub fn tool_runs(name: &str, args: &[&str]) -> bool {
+    Command::new(name)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+pub fn tool_runs_path(path: &Path, args: &[&str]) -> bool {
+    Command::new(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+pub fn ffmpeg_available() -> bool {
+    tool_runs("ffmpeg", &["-version"])
+}
+
+pub fn ffprobe_available() -> bool {
+    tool_runs("ffprobe", &["-version"])
+}
+
+pub fn parse_node_version(output: &str) -> Option<(u32, u32, u32)> {
+    let version = output.trim().trim_start_matches('v');
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()
+        .map(|part| part.split('-').next().unwrap_or(part))
+        .unwrap_or("0")
+        .parse()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn node_supported() -> bool {
+    let output = match Command::new("node").arg("--version").output() {
+        Ok(output) if output.status.success() => output,
+        _ => return false,
+    };
+    parse_node_version(&String::from_utf8_lossy(&output.stdout))
+        .map(|version| version >= (22, 0, 0))
+        .unwrap_or(false)
+}
+
+pub fn aria2c_available() -> bool {
+    resolve_aria2c()
+        .map(|path| tool_runs_path(&path, &["--version"]))
+        .unwrap_or(false)
+}
+
+fn yt_dlp_help_text() -> Option<&'static str> {
+    static HELP: OnceLock<Option<String>> = OnceLock::new();
+    HELP.get_or_init(|| {
+        Command::new(resolve_yt_dlp())
+            .arg("--help")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+            .filter(|text| !text.trim().is_empty())
+    })
+    .as_deref()
+}
+
+fn help_supports_option(help: &str, option: &str) -> bool {
+    let with_equals = format!("{option}=");
+    help.split_whitespace()
+        .any(|token| token == option || token.starts_with(&with_equals))
+}
+
+pub fn yt_dlp_supports_option(option: &str) -> bool {
+    yt_dlp_help_text()
+        .map(|help| help_supports_option(help, option))
+        .unwrap_or(false)
+}
+
+pub fn yt_dlp_missing_capabilities() -> Vec<&'static str> {
+    ["--progress-delta", "--js-runtimes", "--remote-components"]
+        .into_iter()
+        .filter(|option| !yt_dlp_supports_option(option))
+        .collect()
+}
+
+fn push_js_runtime_args(args: &mut Vec<String>, has_node: bool) {
+    if !has_node {
+        return;
+    }
+    if yt_dlp_supports_option("--js-runtimes") {
+        args.push("--js-runtimes".to_string());
+        args.push("node".to_string());
+    }
+    if yt_dlp_supports_option("--remote-components") {
+        args.push("--remote-components".to_string());
+        args.push("ejs:github".to_string());
+    }
+}
+
+fn append_js_runtime_args(cmd: &mut Command, has_node: bool) {
+    if !has_node {
+        return;
+    }
+    if yt_dlp_supports_option("--js-runtimes") {
+        cmd.args(["--js-runtimes", "node"]);
+    }
+    if yt_dlp_supports_option("--remote-components") {
+        cmd.args(["--remote-components", "ejs:github"]);
+    }
+}
+
+fn script_interpreter(path: &Path) -> Option<PathBuf> {
+    let mut file = File::open(path).ok()?;
+    let mut buffer = [0u8; 512];
+    let read = file.read(&mut buffer).ok()?;
+    let head = &buffer[..read];
+    if !head.starts_with(b"#!") {
+        return None;
+    }
+    let line_end = head
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(head.len());
+    let line = String::from_utf8_lossy(&head[2..line_end]);
+    let mut parts = line.split_whitespace();
+    let program = parts.next()?;
+    let candidate = if program == "env" || program.ends_with("/env") {
+        resolve_in_path(parts.next()?)?
+    } else {
+        PathBuf::from(program)
+    };
+    is_executable(&candidate).then_some(candidate)
+}
+
+pub fn yt_dlp_interpreter() -> Option<PathBuf> {
+    let executable = resolve_yt_dlp();
+    let canonical = std::fs::canonicalize(&executable).unwrap_or(executable);
+    script_interpreter(&canonical)
+}
+
+pub fn yt_dlp_origin() -> YtDlpOrigin {
+    let executable = resolve_yt_dlp();
+    let canonical = std::fs::canonicalize(&executable).unwrap_or(executable);
+    let canonical_text = canonical.to_string_lossy();
+    if canonical_text.contains("/pipx/venvs/") {
+        return YtDlpOrigin::Pipx;
+    }
+    if let Some(interpreter) = script_interpreter(&canonical) {
+        let text = interpreter.to_string_lossy();
+        if text.contains("/pipx/") {
+            return YtDlpOrigin::Pipx;
+        }
+        if text.starts_with("/usr/") {
+            return YtDlpOrigin::System;
+        }
+        return YtDlpOrigin::Unknown;
+    }
+    if canonical_text.starts_with("/usr/") {
+        return YtDlpOrigin::System;
+    }
+    if canonical.is_file() {
+        return YtDlpOrigin::Standalone;
+    }
+    YtDlpOrigin::Unknown
+}
+
+pub fn yt_dlp_module_status() -> Option<HashMap<&'static str, bool>> {
+    let interpreter = yt_dlp_interpreter()?;
+    let modules = format!("{PYTHON_MODULES:?}");
+    let script = format!(
+        "import importlib.util, json\n\
+         mods = {modules}\n\
+         out = {{}}\n\
+         for m in mods:\n\
+             try:\n\
+                 out[m] = importlib.util.find_spec(m) is not None\n\
+             except Exception:\n\
+                 out[m] = False\n\
+         print(json.dumps(out))\n"
+    );
+    let output = Command::new(interpreter)
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut status = HashMap::new();
+    for module in PYTHON_MODULES {
+        status.insert(
+            module,
+            value
+                .get(module)
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+        );
+    }
+    Some(status)
+}
+
+pub fn module_outdated_capabilities_warning() -> Option<String> {
+    let missing = yt_dlp_missing_capabilities();
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!("actualiza yt-dlp (faltan {})", missing.join(", ")))
+    }
+}
+
+pub fn module_is_python(name: &str) -> bool {
+    PYTHON_MODULES.contains(&name)
+}
+
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -453,14 +726,7 @@ impl DownloadRequest {
             args.push("--cookies-from-browser".to_string());
             args.push(browser.clone());
         }
-        if self.has_node {
-            args.extend([
-                "--js-runtimes".to_string(),
-                "node".to_string(),
-                "--remote-components".to_string(),
-                "ejs:github".to_string(),
-            ]);
-        }
+        push_js_runtime_args(args, self.has_node);
     }
 
     pub fn build_args(&self) -> Vec<String> {
@@ -482,8 +748,11 @@ impl DownloadRequest {
             "--newline".to_string(),
             "--no-force-overwrites".to_string(),
             "--continue".to_string(),
-            "--progress-delta".to_string(),
-            "0.5".to_string(),
+        ]);
+        if yt_dlp_supports_option("--progress-delta") {
+            args.extend(["--progress-delta".to_string(), "0.5".to_string()]);
+        }
+        args.extend([
             "--progress-template".to_string(),
             "DEOIIN;%(progress.status)s;%(progress.downloaded_bytes)s;%(progress.total_bytes)s;%(progress.total_bytes_estimate)s;%(progress.speed)s;%(progress.eta)s".to_string(),
             "--print-to-file".to_string(),
@@ -911,9 +1180,7 @@ pub fn extract_playlist(
     if let Some(browser) = cookies_browser {
         cmd.arg("--cookies-from-browser").arg(browser);
     }
-    if has_node {
-        cmd.args(["--js-runtimes", "node", "--remote-components", "ejs:github"]);
-    }
+    append_js_runtime_args(&mut cmd, has_node);
     cmd.args(["--extractor-args", "youtube:lang=es"]);
     cmd.args(extra_args);
     cmd.arg(url);
@@ -1114,9 +1381,7 @@ pub fn analyze_formats(
     if let Some(browser) = cookies_browser {
         cmd.arg("--cookies-from-browser").arg(browser);
     }
-    if has_node {
-        cmd.args(["--js-runtimes", "node", "--remote-components", "ejs:github"]);
-    }
+    append_js_runtime_args(&mut cmd, has_node);
     cmd.args(extra_args);
     cmd.arg(url);
 
@@ -1639,5 +1904,23 @@ mod tests {
             .position(|arg| arg == "--playlist-items")
             .expect("la miniatura no debe recorrer toda la lista");
         assert_eq!(thumb_args[position + 1], "1");
+    }
+
+    #[test]
+    fn parses_node_versions_and_requires_version_22() {
+        assert_eq!(parse_node_version("v22.0.0\n"), Some((22, 0, 0)));
+        assert_eq!(parse_node_version("v24.19.0"), Some((24, 19, 0)));
+        assert_eq!(parse_node_version("v22.1.0-rc.1"), Some((22, 1, 0)));
+        assert_eq!(parse_node_version("basura"), None);
+    }
+
+    #[test]
+    fn detects_supported_ytdlp_options_in_help() {
+        let help = "--js-runtimes RUNTIME[:PATH]  Additional\n--remote-components COMPONENT\n--progress-delta SECONDS";
+        assert!(help_supports_option(help, "--js-runtimes"));
+        assert!(help_supports_option(help, "--remote-components"));
+        assert!(help_supports_option(help, "--progress-delta"));
+        assert!(!help_supports_option(help, "--invented-option"));
+        assert!(help_supports_option("--output=FILE", "--output"));
     }
 }

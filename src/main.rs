@@ -7,7 +7,9 @@ use gtk::prelude::*;
 use gtk4 as gtk;
 use cookies::prepare_cookies_file;
 use history::{History, HistoryEntry};
-use requirements::{PackageManager, build_install_command, missing_tools};
+use requirements::{
+    PackageManager, build_install_command, build_pipx_inject_command, missing_tools,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ytdlp::{
     BROWSER_LABELS, DownloadRequest, FormatReport, Preset, ProgressUpdate, analyze_formats,
-    browser_key, command_exists, expanded_aria2c_path_env, format_eta, human_bytes,
-    parse_aria2c_progress, parse_progress, resolve_aria2c, split_extra_args, yt_dlp_version,
+    browser_key, expanded_aria2c_path_env, format_eta, human_bytes, parse_aria2c_progress,
+    parse_progress, split_extra_args, yt_dlp_version,
 };
 
 const APP_TITLE: &str = "deoiinDLP";
@@ -905,14 +907,13 @@ fn cookies_file_value(settings: &Settings) -> Option<PathBuf> {
 }
 
 fn collect_settings(ui: &Ui) -> Settings {
-    let aria_available = resolve_aria2c().is_some();
     Settings {
         destination: ui.dest_entry.text().trim().to_string(),
         preset_index: ui.preset_dd.selected(),
         cookies_file: ui.cookies_entry.text().trim().to_string(),
         browser_index: ui.browser_dd.selected(),
         browser_profile: ui.profile_entry.text().trim().to_string(),
-        use_aria2c: ui.aria2_check.is_active() && aria_available,
+        use_aria2c: ui.aria2_check.is_active(),
         aria2c_connections: ui.conn_spin.value_as_int().max(1) as u32,
         sponsorblock: ui.sponsor_check.is_active(),
         subtitles: ui.subs_check.is_active(),
@@ -942,7 +943,7 @@ fn apply_settings_to_job_request(request: &mut DownloadRequest, settings: &Setti
         Some(settings.format_override.clone())
     };
     request.extra_args = split_extra_args(&settings.extra_args);
-    request.has_node = command_exists("node");
+    request.has_node = ytdlp::node_supported();
 }
 
 fn apply_ui_settings(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -997,6 +998,27 @@ fn compose_status(job: &JobUi) -> String {
     }
 }
 
+fn python_module_error_hint(module: &str) -> String {
+    let origin = ytdlp::yt_dlp_origin();
+    if origin.is_pipx() {
+        let dist = requirements::module_dist_name(module).unwrap_or(module);
+        return format!(
+            "Falta el módulo Python {module} en el entorno pipx de yt-dlp. Ejecuta: pipx inject yt-dlp {dist}, o pulsa Instalar requisitos."
+        );
+    }
+    let package = PackageManager::detect()
+        .and_then(|manager| manager.package_for(module))
+        .or_else(|| requirements::module_system_package(module));
+    match package {
+        Some(package) => format!(
+            "Falta el módulo Python {module} en el intérprete de yt-dlp. Instala el paquete {package} con el gestor de paquetes del sistema, o pulsa Instalar requisitos."
+        ),
+        None => format!(
+            "Falta el módulo Python {module} en el intérprete de yt-dlp. Instálalo en ese entorno con pip o con el gestor de paquetes del sistema."
+        ),
+    }
+}
+
 fn summarize_error(error: &str) -> String {
     let lower = error.to_lowercase();
     if lower.contains("account cookies are no longer valid") {
@@ -1005,8 +1027,28 @@ fn summarize_error(error: &str) -> String {
     if lower.contains("cookies file must be netscape") {
         return "El archivo de cookies no tiene un formato válido. Usa un cookies.txt en formato Netscape o un JSON exportado por una extensión.".to_string();
     }
-    if lower.contains("secretstorage") && lower.contains("not installed") {
-        return "Falta el módulo secretstorage en yt-dlp para leer las cookies del navegador (pipx inject yt-dlp secretstorage).".to_string();
+    if lower.contains("module mutagen was not found")
+        || (lower.contains("mutagen") && lower.contains("not found"))
+    {
+        return python_module_error_hint("mutagen");
+    }
+    if lower.contains("secretstorage")
+        && (lower.contains("not installed") || lower.contains("not available"))
+    {
+        return python_module_error_hint("secretstorage");
+    }
+    if lower.contains("ffprobe and ffmpeg not found")
+        || lower.contains("ffprobe not found")
+        || (lower.contains("ffmpeg") && lower.contains("not found"))
+    {
+        return "Faltan ffmpeg/ffprobe. Instálalos con el gestor de paquetes del sistema o pulsa Instalar requisitos.".to_string();
+    }
+    if lower.contains("no such option")
+        && (lower.contains("--progress-delta")
+            || lower.contains("--js-runtimes")
+            || lower.contains("--remote-components"))
+    {
+        return "La versión de yt-dlp es demasiado antigua para algunas opciones de la app. Actualiza yt-dlp a una versión reciente.".to_string();
     }
     let line = error
         .lines()
@@ -1486,8 +1528,11 @@ fn spawn_download(job: PendingJob, sender: Sender<Event>) {
         let _ = std::fs::remove_file(&job.request.path_file);
         let _ = std::fs::remove_file(&job.request.meta_file);
         let _ = std::fs::remove_file(&info_path);
-        if !thumb_path.is_file() && !filepath.trim().is_empty() {
-            let _ = generate_thumbnail(std::path::Path::new(filepath.trim()), &thumb_path);
+        if !thumb_path.is_file()
+            && !filepath.trim().is_empty()
+            && !generate_thumbnail(std::path::Path::new(filepath.trim()), &thumb_path)
+        {
+            eprintln!("No se pudo generar la miniatura de {}", job.url);
         }
         if thumb_path.is_file() && !thumb_sent {
             let _ = sender.send(Event::Thumbnail {
@@ -2921,48 +2966,83 @@ struct RequirementSummary {
     missing: Vec<&'static str>,
 }
 
+fn missing_python_modules() -> Vec<&'static str> {
+    let origin = ytdlp::yt_dlp_origin();
+    let Some(status) = ytdlp::yt_dlp_module_status() else {
+        return Vec::new();
+    };
+    let mut missing = Vec::new();
+    for module in ytdlp::REQUIRED_PYTHON_MODULES {
+        if !status.get(module).copied().unwrap_or(false) {
+            missing.push(module);
+        }
+    }
+    for module in ytdlp::EXTRA_PYTHON_MODULES {
+        if module == "yt_dlp_ejs" && !origin.is_pipx() {
+            continue;
+        }
+        if !status.get(module).copied().unwrap_or(false) {
+            missing.push(module);
+        }
+    }
+    missing
+}
+
 fn missing_requirements() -> Vec<&'static str> {
     let ytdlp_available = yt_dlp_version().is_some();
-    missing_tools(|tool| match tool {
+    let mut missing = missing_tools(|tool| match tool {
         "yt-dlp" => ytdlp_available,
-        "ffmpeg" => command_exists("ffmpeg"),
-        "node" => command_exists("node"),
-        "aria2c" => resolve_aria2c().is_some(),
+        "ffmpeg" => ytdlp::ffmpeg_available(),
+        "ffprobe" => ytdlp::ffprobe_available(),
+        "node" => ytdlp::node_supported(),
+        "aria2c" => ytdlp::aria2c_available(),
         _ => true,
-    })
+    });
+    missing.extend(missing_python_modules());
+    missing
 }
 
 fn requirement_summary() -> RequirementSummary {
     let ytdlp_version = yt_dlp_version();
-    let ytdlp_line = match &ytdlp_version {
-        Some(version) => format!("yt-dlp {version}"),
+    let origin = ytdlp::yt_dlp_origin();
+    let mut ytdlp_line = match &ytdlp_version {
+        Some(version) => format!("yt-dlp {version} ({})", origin.label()),
         None => "yt-dlp no encontrado".to_string(),
     };
+    if ytdlp_version.is_some() {
+        if let Some(warning) = ytdlp::module_outdated_capabilities_warning() {
+            ytdlp_line.push_str(&format!(" · {warning}"));
+        }
+    }
 
     let tools = [
-        ("ffmpeg", command_exists("ffmpeg")),
-        ("node", command_exists("node")),
-        ("aria2c", resolve_aria2c().is_some()),
+        ("ffmpeg", ytdlp::ffmpeg_available()),
+        ("ffprobe", ytdlp::ffprobe_available()),
+        ("node", ytdlp::node_supported()),
+        ("aria2c", ytdlp::aria2c_available()),
     ];
     let available: Vec<&str> = tools
         .iter()
         .filter(|(_, ok)| *ok)
         .map(|(name, _)| *name)
         .collect();
-    let mut missing: Vec<&'static str> = Vec::new();
-    if ytdlp_version.is_none() {
-        missing.push("yt-dlp");
-    }
-    for (name, ok) in tools {
-        if !ok {
-            missing.push(name);
-        }
-    }
-
-    let tools_line = if available.is_empty() {
-        "ninguna herramienta disponible".to_string()
+    let missing = missing_requirements();
+    let missing_modules: Vec<&str> = missing
+        .iter()
+        .copied()
+        .filter(|key| ytdlp::module_is_python(key))
+        .collect();
+    let module_line = if ytdlp::yt_dlp_module_status().is_none() {
+        "módulos Python: sin datos".to_string()
+    } else if missing_modules.is_empty() {
+        "módulos Python: ok".to_string()
     } else {
-        join_spanish(&available)
+        format!("módulos Python: faltan {}", missing_modules.join(", "))
+    };
+    let tools_line = if available.is_empty() {
+        format!("ninguna herramienta disponible · {module_line}")
+    } else {
+        format!("{} · {module_line}", join_spanish(&available))
     };
     let state_line = if missing.is_empty() {
         "disponibles".to_string()
@@ -3010,16 +3090,70 @@ fn show_install_requirements(ui: &Rc<Ui>) {
         );
         return;
     };
-    let packages = manager.packages_for(&missing);
-    if packages.is_empty() {
+    let pipx_mode = ytdlp::yt_dlp_origin().is_pipx();
+    let system_keys: Vec<&str> = missing
+        .iter()
+        .copied()
+        .filter(|key| !(pipx_mode && ytdlp::module_is_python(key)))
+        .collect();
+    let pipx_modules: Vec<&str> = if pipx_mode {
+        missing
+            .iter()
+            .copied()
+            .filter(|key| ytdlp::module_is_python(key))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let packages = manager.packages_for(&system_keys);
+    if packages.is_empty() && pipx_modules.is_empty() {
+        show_error(
+            &ui.window,
+            "No se pudo preparar la instalación",
+            &format!(
+                "Faltan: {}.\nNo hay paquetes automáticos para estos requisitos en esta instalación. Instálalos manualmente o actualiza yt-dlp con sus extras.",
+                missing.join(", ")
+            ),
+        );
         return;
     }
+
+    let mut actions = Vec::new();
+    if !packages.is_empty() {
+        actions.push(format!(
+            "Con {}: {}",
+            manager.binary(),
+            packages.join(", ")
+        ));
+    }
+    if !pipx_modules.is_empty() {
+        actions.push(format!(
+            "Módulos Python en el entorno pipx de yt-dlp: {}",
+            pipx_modules.join(", ")
+        ));
+    }
+    let privilege_note = if !packages.is_empty() && unsafe { libc::geteuid() != 0 } {
+        "\n\nEl sistema pedirá la contraseña de administrador para los paquetes."
+    } else {
+        ""
+    };
     let detail = format!(
-        "Herramientas que faltan: {}.\nSe instalarán con {}: {}.\n\nEl sistema pedirá la contraseña de administrador.",
+        "Requisitos que faltan: {}.\n{}{}",
         missing.join(", "),
-        manager.binary(),
-        packages.join(", ")
+        actions.join("\n"),
+        privilege_note
     );
+    let summary = if packages.is_empty() {
+        format!("módulos Python: {}", pipx_modules.join(", "))
+    } else if pipx_modules.is_empty() {
+        format!("paquetes: {}", packages.join(", "))
+    } else {
+        format!(
+            "paquetes: {} · módulos Python: {}",
+            packages.join(", "),
+            pipx_modules.join(", ")
+        )
+    };
     let dialog = gtk::AlertDialog::builder()
         .message("Instalar requisitos faltantes")
         .detail(detail)
@@ -3034,33 +3168,46 @@ fn show_install_requirements(ui: &Rc<Ui>) {
         move |result| {
             if let Ok(choice) = result {
                 if choice == 1 {
-                    start_requirement_install(&ui_c, manager, packages);
+                    let mut commands = Vec::new();
+                    if !packages.is_empty() {
+                        let privileged = unsafe { libc::geteuid() != 0 };
+                        match build_install_command(manager, &packages, privileged) {
+                            Ok(command) => commands.push(command),
+                            Err(err) => {
+                                show_error(
+                                    &ui_c.window,
+                                    "No se pudo iniciar la instalación",
+                                    &err,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    if !pipx_modules.is_empty() {
+                        match build_pipx_inject_command(&pipx_modules) {
+                            Ok(command) => commands.push(command),
+                            Err(err) => {
+                                show_error(
+                                    &ui_c.window,
+                                    "No se pudo iniciar la instalación",
+                                    &err,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    start_requirement_install(&ui_c, commands, summary);
                 }
             }
         },
     );
 }
 
-fn start_requirement_install(
-    ui: &Rc<Ui>,
-    manager: PackageManager,
-    packages: Vec<String>,
-) {
+fn start_requirement_install(ui: &Rc<Ui>, mut commands: Vec<Command>, summary: String) {
     if ui.install_in_progress.replace(true) {
         return;
     }
     ui.install_req_btn.set_sensitive(false);
-
-    let privileged = unsafe { libc::geteuid() != 0 };
-    let mut command = match build_install_command(manager, &packages, privileged) {
-        Ok(command) => command,
-        Err(err) => {
-            ui.install_in_progress.set(false);
-            refresh_requirements(ui);
-            show_error(&ui.window, "No se pudo iniciar la instalación", &err);
-            return;
-        }
-    };
 
     let window = gtk::Window::builder()
         .title("Instalando requisitos")
@@ -3081,7 +3228,7 @@ fn start_requirement_install(
     page.append(&heading);
 
     let status_label = gtk::Label::new(Some(
-        "Ejecutando el gestor de paquetes. Escribe la contraseña si el sistema la pide.",
+        "Ejecutando la instalación. Escribe la contraseña si el sistema la pide.",
     ));
     status_label.set_xalign(0.0);
     status_label.set_wrap(true);
@@ -3092,8 +3239,9 @@ fn start_requirement_install(
     let spinner = gtk::Spinner::new();
     spinner.start();
     spinner_row.append(&spinner);
-    let packages_label = gtk::Label::new(Some(&format!("Paquetes: {}", packages.join(", "))));
+    let packages_label = gtk::Label::new(Some(&format!("Instalando {summary}")));
     packages_label.set_xalign(0.0);
+    packages_label.set_wrap(true);
     spinner_row.append(&packages_label);
     page.append(&spinner_row);
 
@@ -3123,7 +3271,7 @@ fn start_requirement_install(
 
     let (sender, receiver) = mpsc::channel::<InstallMessage>();
     std::thread::spawn(move || {
-        let result = run_install_command(&mut command, &sender);
+        let result = run_install_command(&mut commands, &sender);
         let (success, detail) = match result {
             Ok(()) => (true, String::new()),
             Err(err) => (false, err),
@@ -3172,7 +3320,7 @@ fn start_requirement_install(
             if success {
                 status_c.set_text("Requisitos instalados correctamente.");
                 refresh_requirements(&ui_p);
-                let aria_available = resolve_aria2c().is_some();
+                let aria_available = ytdlp::aria2c_available();
                 ui_p.aria2_check.set_sensitive(aria_available);
                 if aria_available && !ui_p.aria2_check.is_active() {
                     ui_p.aria2_check.set_active(true);
@@ -3199,39 +3347,42 @@ fn spawn_install_reader<R: std::io::Read + Send + 'static>(
 }
 
 fn run_install_command(
-    command: &mut Command,
+    commands: &mut [Command],
     sender: &Sender<InstallMessage>,
 ) -> Result<(), String> {
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("No se pudo ejecutar el gestor de paquetes: {err}"))?;
-    let out_handle = child
-        .stdout
-        .take()
-        .map(|out| spawn_install_reader(out, sender.clone()));
-    let err_handle = child
-        .stderr
-        .take()
-        .map(|err| spawn_install_reader(err, sender.clone()));
+    for command in commands {
+        let program = command.get_program().to_string_lossy().to_string();
+        let _ = sender.send(InstallMessage::Line(format!("→ {program}")));
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("No se pudo ejecutar {program}: {err}"))?;
+        let out_handle = child
+            .stdout
+            .take()
+            .map(|out| spawn_install_reader(out, sender.clone()));
+        let err_handle = child
+            .stderr
+            .take()
+            .map(|err| spawn_install_reader(err, sender.clone()));
 
-    let status = child
-        .wait()
-        .map_err(|err| format!("Error esperando a la instalación: {err}"))?;
-    if let Some(handle) = out_handle {
-        let _ = handle.join();
+        let status = child
+            .wait()
+            .map_err(|err| format!("Error esperando a {program}: {err}"))?;
+        if let Some(handle) = out_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = err_handle {
+            let _ = handle.join();
+        }
+        if !status.success() {
+            let code = status
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "desconocido".to_string());
+            return Err(format!("{program} terminó con código {code}."));
+        }
     }
-    if let Some(handle) = err_handle {
-        let _ = handle.join();
-    }
-    if status.success() {
-        Ok(())
-    } else {
-        let code = status
-            .code()
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "desconocido".to_string());
-        Err(format!("El gestor de paquetes terminó con código {code}."))
-    }
+    Ok(())
 }
 
 fn build_sidebar(ui_builder: &mut UiBuilder) -> gtk::Box {
@@ -3748,7 +3899,7 @@ fn build_cookies_page(ui_builder: &mut UiBuilder) -> gtk::Box {
     browser_card.append(&profile_entry);
 
     let note = muted_label(
-        "Usa una sola opción: si indicas un archivo, se usa en lugar del navegador. Se aceptan cookies.txt en formato Netscape y archivos JSON exportados por extensiones (se convierten automáticamente). Si la extracción del navegador falla, cierra el navegador e inténtalo de nuevo; en navegadores Chromium puede hacer falta el módulo secretstorage en yt-dlp (pipx inject yt-dlp secretstorage).",
+        "Usa una sola opción: si indicas un archivo, se usa en lugar del navegador. Se aceptan cookies.txt en formato Netscape y archivos JSON exportados por extensiones (se convierten automáticamente). Si la extracción del navegador falla, cierra el navegador e inténtalo de nuevo. En navegadores Chromium es necesario el módulo Python secretstorage: instálalo con pipx inject yt-dlp secretstorage si usas yt-dlp de pipx, o con el paquete python3-secretstorage del sistema; la barra lateral indica si falta y el botón Instalar requisitos puede añadirlo.",
     );
     note.set_margin_top(4);
     browser_card.append(&note);
@@ -3826,7 +3977,7 @@ fn build_ui(app: &gtk::Application) {
     window.set_titlebar(Some(&header));
     window.set_child(Some(&root));
 
-    let aria_available = resolve_aria2c().is_some();
+    let aria_available = ytdlp::aria2c_available();
 
     let ui = Rc::new(Ui {
         window: window.clone(),
@@ -4183,7 +4334,7 @@ fn build_ui(app: &gtk::Application) {
                     cookies_file.as_deref(),
                     browser.as_deref(),
                     &extra,
-                    command_exists("node"),
+                    ytdlp::node_supported(),
                 );
                 let _ = sender.send(Event::Formats { url, result });
             });
@@ -4250,7 +4401,7 @@ fn build_ui(app: &gtk::Application) {
                 cookies_browser_value(&settings)
             };
             let extra_args = split_extra_args(&settings.extra_args);
-            let has_node = command_exists("node");
+            let has_node = ytdlp::node_supported();
 
             let template = DownloadRequest {
                 urls: Vec::new(),

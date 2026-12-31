@@ -10,6 +10,12 @@ DESKTOP_NAME="io.github.rodalvis_sys.DeoiinDLP.desktop"
 
 cargo build --release
 
+if ldd target/release/deoiindlp 2>&1 | grep -q 'not found'; then
+    echo "Error: el binario tiene bibliotecas compartidas sin resolver:" >&2
+    ldd target/release/deoiindlp >&2
+    exit 1
+fi
+
 ARIA2C="${ARIA2C:-}"
 if [ -z "$ARIA2C" ]; then
     for candidate in \
@@ -21,6 +27,10 @@ if [ -z "$ARIA2C" ]; then
             break
         fi
     done
+fi
+if [ -n "$ARIA2C" ] && ldd "$ARIA2C" 2>/dev/null | grep -q 'not found'; then
+    echo "Aviso: $ARIA2C tiene bibliotecas compartidas sin resolver; no se empaquetará." >&2
+    ARIA2C=""
 fi
 if [ -z "$ARIA2C" ]; then
     echo "Aviso: no se encontró aria2c; el paquete se construirá sin él." >&2
@@ -53,8 +63,8 @@ Version: ${VERSION}
 Section: video
 Priority: optional
 Architecture: ${ARCH}
-Depends: libc6, libgtk-4-1 (>= 4.10), libsqlite3-0, ffmpeg, yt-dlp, ca-certificates
-Recommends: xdg-utils
+Depends: libc6 (>= 2.39), libgtk-4-1 (>= 4.10), libsqlite3-0, ffmpeg, yt-dlp, ca-certificates, python3-mutagen, python3-secretstorage, xdg-utils
+Recommends: aria2, nodejs
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Rodalvis <rodalvis-sys@users.noreply.github.com>
 Homepage: https://github.com/rodalvis-sys/deoiinDLP
