@@ -1357,6 +1357,7 @@ pub struct PlaylistEntry {
     pub url: String,
     pub title: String,
     pub channel: String,
+    pub thumbnail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1407,10 +1408,43 @@ fn playlist_entry_from_json(value: &serde_json::Value) -> Option<PlaylistEntry> 
         .unwrap_or("")
         .trim()
         .to_string();
+    let thumbnail = {
+        let mut candidates: Vec<(u64, String)> = Vec::new();
+        if let Some(thumbnails) = object.get("thumbnails").and_then(|value| value.as_array()) {
+            for item in thumbnails {
+                let Some(url) = item
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                else {
+                    continue;
+                };
+                let width = item.get("width").and_then(|value| value.as_u64()).unwrap_or(0);
+                candidates.push((width, url.to_string()));
+            }
+        }
+        if candidates.is_empty() {
+            object
+                .get("thumbnail")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+        } else {
+            candidates.sort_by_key(|(width, _)| std::cmp::Reverse(*width));
+            let chosen = candidates
+                .iter()
+                .find(|(width, _)| *width > 0 && *width <= 640)
+                .or_else(|| candidates.first());
+            chosen.map(|(_, url)| url.clone())
+        }
+    };
     Some(PlaylistEntry {
         url,
         title,
         channel,
+        thumbnail,
     })
 }
 
@@ -2241,7 +2275,11 @@ mod tests {
                     "title": "May Be",
                     "url": "https://music.youtube.com/watch?v=nMKy61ylsrU",
                     "ie_key": "Youtube",
-                    "channel": "YIRUMA place / 이루마 official"
+                    "channel": "YIRUMA place / 이루마 official",
+                    "thumbnails": [
+                        {"url": "https://i.ytimg.com/vi/nMKy61ylsrU/maxresdefault.jpg", "width": 1280, "height": 720},
+                        {"url": "https://i.ytimg.com/vi/nMKy61ylsrU/hqdefault.jpg", "width": 480, "height": 360}
+                    ]
                 },
                 {
                     "_type": "url",
@@ -2259,7 +2297,12 @@ mod tests {
         assert_eq!(parsed.entries[0].url, "https://music.youtube.com/watch?v=nMKy61ylsrU");
         assert_eq!(parsed.entries[0].title, "May Be");
         assert_eq!(parsed.entries[0].channel, "YIRUMA place / 이루마 official");
+        assert_eq!(
+            parsed.entries[0].thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/nMKy61ylsrU/hqdefault.jpg")
+        );
         assert_eq!(parsed.entries[1].channel, "YIRUMA place / 이루마 official");
+        assert_eq!(parsed.entries[1].thumbnail, None);
         let empty = parse_playlist_expansion(r#"{"_type":"playlist","entries":[]}"#);
         assert!(empty.is_err());
     }

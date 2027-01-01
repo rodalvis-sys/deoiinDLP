@@ -21,6 +21,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -475,9 +476,16 @@ struct JobUi {
     group_id: u64,
 }
 
+struct PreviewWindow {
+    boxes: Vec<gtk::Box>,
+    cancel: Arc<AtomicBool>,
+}
+
 struct AppState {
     next_id: u64,
     next_group_id: u64,
+    next_preview_id: u64,
+    preview_windows: HashMap<u64, PreviewWindow>,
     running: usize,
     pending: VecDeque<PendingJob>,
     paused: Vec<PendingJob>,
@@ -556,6 +564,11 @@ enum Event {
     SubscriptionChecked {
         id: u64,
         result: Result<ytdlp::PlaylistExpansion, String>,
+    },
+    PlaylistThumbnail {
+        token: u64,
+        index: usize,
+        path: PathBuf,
     },
 }
 
@@ -735,6 +748,146 @@ fn escape_markup(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn preview_cache_dir() -> PathBuf {
+    let dir = thumbs_cache_dir().join("previews");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn preview_thumbnail_url(entry: &ytdlp::PlaylistEntry) -> Option<String> {
+    if let Some(id) = ytdlp::youtube_video_id(&entry.url) {
+        return Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+    }
+    entry
+        .thumbnail
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .map(str::to_string)
+}
+
+fn preview_cache_path(dir: &std::path::Path, url: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    dir.join(format!("preview-{:016x}.jpg", hasher.finish()))
+}
+
+fn fetch_preview_image(url: &str, dest: &std::path::Path) -> bool {
+    if dest
+        .metadata()
+        .map(|metadata| metadata.is_file() && metadata.len() > 0)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(dir) = dest.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp = dest.with_extension(format!("part-{}-{stamp}.jpg", std::process::id()));
+    let curl_ok = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", "-o"])
+        .arg(&tmp)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+        && tmp
+            .metadata()
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false);
+    let ok = if curl_ok {
+        std::fs::rename(&tmp, dest).is_ok()
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-rw_timeout",
+                "20000000",
+                "-i",
+            ])
+            .arg(url)
+            .args(["-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4"])
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+            && tmp
+                .metadata()
+                .map(|metadata| metadata.len() > 0)
+                .unwrap_or(false);
+        ffmpeg_ok && std::fs::rename(&tmp, dest).is_ok()
+    };
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    ok
+}
+
+fn spawn_preview_fetch(
+    state: &Rc<RefCell<AppState>>,
+    token: u64,
+    urls: Vec<Option<String>>,
+    cancel: Arc<AtomicBool>,
+) {
+    if urls.iter().all(Option::is_none) {
+        return;
+    }
+    let sender = state.borrow().sender.clone();
+    let cache_dir = preview_cache_dir();
+    let next = Arc::new(Mutex::new(0usize));
+    let workers = urls.len().clamp(1, 4);
+    for _ in 0..workers {
+        let urls = urls.clone();
+        let next = next.clone();
+        let sender = sender.clone();
+        let cache_dir = cache_dir.clone();
+        let cancel = cancel.clone();
+        std::thread::spawn(move || loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let index = {
+                let mut guard = match next.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => break,
+                };
+                let index = *guard;
+                *guard += 1;
+                index
+            };
+            let Some(slot) = urls.get(index) else {
+                break;
+            };
+            let Some(url) = slot.as_deref() else {
+                continue;
+            };
+            let dest = preview_cache_path(&cache_dir, url);
+            if fetch_preview_image(url, &dest) && !cancel.load(Ordering::Relaxed) {
+                let _ = sender.send(Event::PlaylistThumbnail {
+                    token,
+                    index,
+                    path: dest,
+                });
+            }
+        });
+    }
+}
+
 fn show_playlist_selection_window(
     ui: &Rc<Ui>,
     state: &Rc<RefCell<AppState>>,
@@ -749,8 +902,8 @@ fn show_playlist_selection_window(
         .title("Seleccionar videos")
         .transient_for(&ui.window)
         .modal(true)
-        .default_width(620)
-        .default_height(560)
+        .default_width(720)
+        .default_height(640)
         .build();
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 10);
     outer.set_margin_top(18);
@@ -784,21 +937,47 @@ fn show_playlist_selection_window(
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
     list.add_css_class("boxed-list");
+    let preview_urls: Vec<Option<String>> = entries.iter().map(preview_thumbnail_url).collect();
     let mut checks: Vec<gtk::CheckButton> = Vec::with_capacity(entries.len());
+    let mut preview_boxes: Vec<gtk::Box> = Vec::with_capacity(entries.len());
     for entry in &entries {
-        let label = if entry.channel.trim().is_empty() {
-            entry.title.clone()
-        } else {
-            format!("{} — {}", entry.title, entry.channel.trim())
-        };
-        let check = gtk::CheckButton::with_label(&label);
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row_box.set_margin_top(5);
+        row_box.set_margin_bottom(5);
+        row_box.set_margin_start(6);
+        row_box.set_margin_end(6);
+
+        let thumb_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        thumb_box.add_css_class("thumb");
+        thumb_box.set_size_request(THUMB_W, THUMB_H);
+        thumb_box.set_valign(gtk::Align::Center);
+        thumb_box.set_overflow(gtk::Overflow::Hidden);
+        fill_thumb_box(&thumb_box, None, "video-x-generic-symbolic");
+        row_box.append(&thumb_box);
+        preview_boxes.push(thumb_box);
+
+        let check = gtk::CheckButton::new();
         check.set_active(true);
+        check.set_hexpand(true);
+        check.set_valign(gtk::Align::Center);
         check.set_tooltip_text(Some(&entry.url));
-        check.set_margin_top(4);
-        check.set_margin_bottom(4);
-        check.set_margin_start(6);
-        check.set_margin_end(6);
-        list.append(&check);
+        let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text_box.set_valign(gtk::Align::Center);
+        let title_label = gtk::Label::new(Some(&entry.title));
+        title_label.set_xalign(0.0);
+        title_label.set_wrap(true);
+        title_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        text_box.append(&title_label);
+        if !entry.channel.trim().is_empty() {
+            let channel_label = gtk::Label::new(Some(entry.channel.trim()));
+            channel_label.set_xalign(0.0);
+            channel_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            channel_label.add_css_class("muted");
+            text_box.append(&channel_label);
+        }
+        check.set_child(Some(&text_box));
+        row_box.append(&check);
+        list.append(&row_box);
         checks.push(check);
     }
     let scroll = gtk::ScrolledWindow::new();
@@ -910,6 +1089,32 @@ fn show_playlist_selection_window(
             }
             pump_queue(&ui_c, &state_c);
             window_c.close();
+        });
+    }
+    let token = {
+        let mut st = state.borrow_mut();
+        st.next_preview_id += 1;
+        st.next_preview_id
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut st = state.borrow_mut();
+        st.preview_windows.insert(
+            token,
+            PreviewWindow {
+                boxes: preview_boxes,
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    spawn_preview_fetch(state, token, preview_urls, cancel);
+    {
+        let state_c = state.clone();
+        window.connect_close_request(move |_| {
+            if let Some(preview) = state_c.borrow_mut().preview_windows.remove(&token) {
+                preview.cancel.store(true, Ordering::Relaxed);
+            }
+            gtk::glib::Propagation::Proceed
         });
     }
     window.present();
@@ -3306,6 +3511,14 @@ fn send_notification(window: &gtk::ApplicationWindow, id: u64, heading: &str, bo
 
 fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
     match event {
+        Event::PlaylistThumbnail { token, index, path } => {
+            let st = state.borrow();
+            if let Some(preview) = st.preview_windows.get(&token) {
+                if let Some(thumb_box) = preview.boxes.get(index) {
+                    fill_thumb_box(thumb_box, Some(&path), "video-x-generic-symbolic");
+                }
+            }
+        }
         Event::Meta { id, title, channel } => {
             let mut st = state.borrow_mut();
             if let Some(job) = st.jobs.get_mut(&id) {
@@ -5434,6 +5647,8 @@ fn build_ui(app: &gtk::Application) {
         settings,
         subscriptions: SubscriptionsStore::load(),
         subscription_checks: HashSet::new(),
+        next_preview_id: 0,
+        preview_windows: HashMap::new(),
         sender,
     }));
 
@@ -6056,6 +6271,37 @@ mod tests {
 
     fn test_channel() -> (Sender<InstallMessage>, mpsc::Receiver<InstallMessage>) {
         mpsc::channel()
+    }
+
+    #[test]
+    fn resolves_preview_thumbnail_urls() {
+        let youtube = ytdlp::PlaylistEntry {
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            title: "Video".to_string(),
+            channel: String::new(),
+            thumbnail: None,
+        };
+        assert_eq!(
+            preview_thumbnail_url(&youtube).as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+        );
+        let generic = ytdlp::PlaylistEntry {
+            url: "https://example.com/video".to_string(),
+            title: "Video".to_string(),
+            channel: String::new(),
+            thumbnail: Some("https://example.com/thumb.jpg".to_string()),
+        };
+        assert_eq!(
+            preview_thumbnail_url(&generic).as_deref(),
+            Some("https://example.com/thumb.jpg")
+        );
+        let missing = ytdlp::PlaylistEntry {
+            url: "https://example.com/video".to_string(),
+            title: "Video".to_string(),
+            channel: String::new(),
+            thumbnail: None,
+        };
+        assert_eq!(preview_thumbnail_url(&missing), None);
     }
 
     #[test]

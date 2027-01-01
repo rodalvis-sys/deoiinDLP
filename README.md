@@ -26,7 +26,7 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 
 - **Video o audio**: mejor calidad en MP4 (y MKV), 1080p, 720p, 480p, 360p, **1440p**, **2160p**, MP3 192/320 kbps, M4A, Opus y FLAC.
 - **Varios enlaces a la vez**: uno por línea, con cola y descargas simultáneas configurables (2 por defecto). También se pueden **arrastrar y soltar** enlaces o pegarlos desde el portapapeles con **Pegar enlaces**.
-- **Selección de videos de una lista**: al expandir una lista se abre una ventana con casillas para elegir qué videos descargar (con botones para seleccionar todo o quitar la selección) antes de encolarlos.
+- **Selección de videos de una lista**: al expandir una lista se abre una ventana con **vista previa en miniatura** y casillas para elegir qué videos descargar (con botones para seleccionar todo o quitar la selección) antes de encolarlos. Las miniaturas se cargan en segundo plano y se guardan en caché.
 - **Nombre, recorte y capítulos**: en Configuración se define la plantilla de nombre de archivo de `yt-dlp` (por ejemplo `%(uploader)s - %(title)s.%(ext)s`), un rango de recorte con `--download-sections` y la opción de separar en archivos por capítulos (`--split-chapters`, usando `%(section_number)02d` y `%(section_title)s`).
 - **Límite de velocidad**: control numérico en Configuración que se traduce en `--limit-rate` (KiB/s; 0 lo desactiva).
 - **Descargas programadas**: la ventana de añadir descarga permite indicar fecha y hora; el trabajo queda como **Programada** en la cola y empieza automáticamente al llegar el momento, incluso tras reiniciar la app.

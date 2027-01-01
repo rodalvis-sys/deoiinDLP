@@ -172,6 +172,7 @@ mod tests {
             url: url.to_string(),
             title: url.to_string(),
             channel: String::new(),
+            thumbnail: None,
         }
     }
 
