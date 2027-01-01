@@ -8,7 +8,8 @@ use gtk4 as gtk;
 use cookies::prepare_cookies_file;
 use history::{History, HistoryEntry};
 use requirements::{
-    PackageManager, build_install_command, build_pipx_inject_command, missing_tools,
+    PackageManager, build_install_command, build_pipx_inject_command, build_update_ytdlp_command,
+    missing_tools,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -301,6 +302,7 @@ struct Settings {
     extra_args: String,
     max_concurrent: u32,
     existing_file_policy: ExistingFilePolicy,
+    notifications: bool,
 }
 
 impl Default for Settings {
@@ -329,6 +331,7 @@ impl Default for Settings {
             extra_args: String::new(),
             max_concurrent: 2,
             existing_file_policy: ExistingFilePolicy::Skip,
+            notifications: true,
         }
     }
 }
@@ -450,6 +453,8 @@ struct JobUi {
     progress: gtk::ProgressBar,
     pause_btn: gtk::Button,
     cancel_btn: gtk::Button,
+    details_btn: gtk::Button,
+    error_detail: Rc<RefCell<String>>,
     pgid: Arc<Mutex<Option<i32>>>,
     channel: String,
     status_text: String,
@@ -556,6 +561,9 @@ struct Ui {
     extra_entry: gtk::Entry,
     concurrent_spin: gtk::SpinButton,
     existing_dd: gtk::DropDown,
+    notifications_check: gtk::CheckButton,
+    ytdlp_status_label: gtk::Label,
+    update_ytdlp_btn: gtk::Button,
     cookies_entry: gtk::Entry,
     browser_dd: gtk::DropDown,
     profile_entry: gtk::Entry,
@@ -629,6 +637,70 @@ fn show_error(parent: &impl IsA<gtk::Window>, message: &str, detail: &str) {
         .buttons(["Aceptar"])
         .build();
     dialog.show(Some(parent));
+}
+
+fn show_error_details(parent: &impl IsA<gtk::Window>, title: &str, error: &str) {
+    let win = gtk::Window::builder()
+        .title("Detalles del error")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(760)
+        .default_height(520)
+        .build();
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    root.add_css_class("app-root");
+    root.set_margin_top(20);
+    root.set_margin_bottom(20);
+    root.set_margin_start(20);
+    root.set_margin_end(20);
+
+    let heading = page_title("Detalles del error");
+    root.append(&heading);
+
+    if !title.trim().is_empty() {
+        let subtitle = muted_label(title.trim());
+        root.append(&subtitle);
+    }
+
+    let view = gtk::TextView::new();
+    view.set_editable(false);
+    view.set_cursor_visible(false);
+    view.set_monospace(true);
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.buffer().set_text(error);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    scroll.add_css_class("entry-field");
+    scroll.set_child(Some(&view));
+    root.append(&scroll);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+
+    let copy_btn = gtk::Button::with_label("Copiar");
+    style_secondary(&copy_btn);
+    let error_c = error.to_string();
+    copy_btn.connect_clicked(move |button| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&error_c);
+            button.set_label("Copiado");
+        }
+    });
+
+    let close_btn = gtk::Button::with_label("Cerrar");
+    close_btn.add_css_class("primary");
+    let win_c = win.clone();
+    close_btn.connect_clicked(move |_| win_c.close());
+
+    actions.append(&copy_btn);
+    actions.append(&close_btn);
+    root.append(&actions);
+
+    win.set_child(Some(&root));
+    win.present();
 }
 
 const THUMB_W: i32 = 112;
@@ -930,6 +1002,7 @@ fn collect_settings(ui: &Ui) -> Settings {
         extra_args: ui.extra_entry.text().to_string(),
         max_concurrent: ui.concurrent_spin.value_as_int().clamp(1, 10) as u32,
         existing_file_policy: ExistingFilePolicy::from_index(ui.existing_dd.selected()),
+        notifications: ui.notifications_check.is_active(),
     }
 }
 
@@ -1777,6 +1850,7 @@ struct DownloadRowWidgets {
     progress: gtk::ProgressBar,
     pause_btn: gtk::Button,
     cancel_btn: gtk::Button,
+    details_btn: gtk::Button,
 }
 
 fn icon_button(icon_name: &str, tooltip: &str) -> gtk::Button {
@@ -1861,10 +1935,13 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
     text_box.append(&title_label);
     text_box.append(&status_label);
 
+    let details_btn = icon_button("dialog-warning-symbolic", "Ver detalles del error");
+    details_btn.set_visible(false);
     let pause_btn = icon_button("media-playback-pause-symbolic", "Pausar");
     let cancel_btn = icon_button("process-stop-symbolic", "Cancelar");
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     buttons.set_valign(gtk::Align::Center);
+    buttons.append(&details_btn);
     buttons.append(&pause_btn);
     buttons.append(&cancel_btn);
 
@@ -1895,6 +1972,7 @@ fn build_download_row(url: &str) -> DownloadRowWidgets {
         progress,
         pause_btn,
         cancel_btn,
+        details_btn,
     }
 }
 
@@ -2233,6 +2311,19 @@ fn register_job(
     };
     let pause_btn = widgets.pause_btn.clone();
     let cancel_btn = widgets.cancel_btn.clone();
+    let error_detail = Rc::new(RefCell::new(String::new()));
+    {
+        let window = ui.window.clone();
+        let title_label = widgets.title_label.clone();
+        let error_detail = error_detail.clone();
+        widgets.details_btn.connect_clicked(move |_| {
+            let detail = error_detail.borrow().clone();
+            if detail.trim().is_empty() {
+                return;
+            }
+            show_error_details(&window, &title_label.text(), &detail);
+        });
+    }
     let mut toggle_to_wire: Option<(u64, gtk::Button)> = None;
     {
         let mut st = state.borrow_mut();
@@ -2267,6 +2358,8 @@ fn register_job(
             progress: widgets.progress,
             pause_btn: pause_btn.clone(),
             cancel_btn: cancel_btn.clone(),
+            details_btn: widgets.details_btn,
+            error_detail,
             pgid: job.pgid.clone(),
             channel,
             status_text: status.to_string(),
@@ -2513,7 +2606,7 @@ fn build_history_row(
     left.append(&meta_label);
 
     if !entry.error.trim().is_empty() {
-        let error_label = gtk::Label::new(Some(&entry.error));
+        let error_label = gtk::Label::new(Some(&summarize_error(&entry.error)));
         error_label.set_xalign(0.0);
         error_label.set_wrap(true);
         error_label.add_css_class("detail-label");
@@ -2551,6 +2644,25 @@ fn build_history_row(
         });
     }
 
+    let details_btn = if !entry.error.trim().is_empty() {
+        let btn = gtk::Button::with_label("Ver detalles");
+        btn.set_tooltip_text(Some("Ver la salida completa del error y copiarla"));
+        style_secondary(&btn);
+        let window = ui.window.clone();
+        let title = if entry.title.trim().is_empty() {
+            entry.url.clone()
+        } else {
+            entry.title.clone()
+        };
+        let error = entry.error.clone();
+        btn.connect_clicked(move |_| {
+            show_error_details(&window, &title, &error);
+        });
+        Some(btn)
+    } else {
+        None
+    };
+
     let completed = entry.status.trim().eq_ignore_ascii_case("Completado");
     let retry_btn = if completed {
         None
@@ -2586,12 +2698,19 @@ fn build_history_row(
         buttons.append(play_btn);
     }
     buttons.append(&open_btn);
+    if let Some(details_btn) = &details_btn {
+        buttons.append(details_btn);
+    }
     if let Some(retry_btn) = &retry_btn {
         buttons.append(retry_btn);
     }
     buttons.append(&delete_btn);
-    outer.append(&left);
-    outer.append(&buttons);
+    buttons.set_halign(gtk::Align::End);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    content.set_hexpand(true);
+    content.append(&left);
+    content.append(&buttons);
+    outer.append(&content);
     row.set_child(Some(&outer));
     row
 }
@@ -2759,6 +2878,44 @@ fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn notification_content(
+    title: &str,
+    url: &str,
+    mode: &str,
+    success: bool,
+    error: &str,
+) -> (String, String) {
+    let name = if title.trim().is_empty() {
+        url.trim()
+    } else {
+        title.trim()
+    };
+    if success {
+        let body = if mode.trim().is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} · {}", mode.trim())
+        };
+        ("Descarga completada".to_string(), body)
+    } else {
+        (
+            "Error en la descarga".to_string(),
+            format!("{name} · {}", summarize_error(error)),
+        )
+    }
+}
+
+fn send_notification(window: &gtk::ApplicationWindow, id: u64, heading: &str, body: &str) {
+    use gtk::gio::prelude::ApplicationExt;
+    let Some(app) = window.application() else {
+        return;
+    };
+    let notification = gtk::gio::Notification::new(heading);
+    notification.set_body(Some(body));
+    notification.set_default_action("app.focus");
+    app.send_notification(Some(&format!("deoiindlp-job-{id}")), &notification);
+}
+
 fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
     match event {
         Event::Meta { id, title, channel } => {
@@ -2866,6 +3023,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
         } => {
             let mut st = state.borrow_mut();
             st.running_jobs.remove(&id);
+            let notifications_enabled = st.settings.notifications;
             let final_status = if cancelled {
                 "Cancelado"
             } else if success && skipped_existing {
@@ -2907,6 +3065,12 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 if let Ok(mut guard) = job_ui.pgid.lock() {
                     *guard = None;
                 }
+                if !success && !cancelled && !error.trim().is_empty() {
+                    *job_ui.error_detail.borrow_mut() = error.clone();
+                    job_ui.details_btn.set_visible(true);
+                } else {
+                    job_ui.details_btn.set_visible(false);
+                }
             }
 
             let history_error = if success {
@@ -2934,10 +3098,21 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 }
                 Err(err) => eprintln!("No se pudo guardar en el historial: {err}"),
             }
+            let notification = if notifications_enabled
+                && !cancelled
+                && (!success || !skipped_existing)
+            {
+                Some(notification_content(&title, &url, &mode, success, &error))
+            } else {
+                None
+            };
             st.running = st.running.saturating_sub(1);
             save_queue(&st);
             drop(st);
 
+            if let Some((heading, body)) = notification {
+                send_notification(&ui.window, id, &heading, &body);
+            }
             refresh_history(ui, state);
             pump_queue(ui, state);
         }
@@ -3121,6 +3296,9 @@ struct UiBuilder {
     conn_spin: Option<gtk::SpinButton>,
     concurrent_spin: Option<gtk::SpinButton>,
     existing_dd: Option<gtk::DropDown>,
+    notifications_check: Option<gtk::CheckButton>,
+    ytdlp_status_label: Option<gtk::Label>,
+    update_ytdlp_btn: Option<gtk::Button>,
     extra_entry: Option<gtk::Entry>,
     format_btn: Option<gtk::Button>,
     download_btn: Option<gtk::Button>,
@@ -3163,6 +3341,7 @@ fn join_spanish(items: &[&str]) -> String {
 
 struct RequirementSummary {
     ytdlp_line: String,
+    ytdlp_available: bool,
     tools_line: String,
     state_line: String,
     missing: Vec<&'static str>,
@@ -3258,6 +3437,7 @@ fn requirement_summary() -> RequirementSummary {
 
     RequirementSummary {
         ytdlp_line,
+        ytdlp_available: ytdlp_version.is_some(),
         tools_line,
         state_line,
         missing,
@@ -3272,6 +3452,10 @@ fn refresh_requirements(ui: &Ui) {
     ui.install_req_btn.set_visible(!summary.missing.is_empty());
     ui.install_req_btn
         .set_sensitive(!ui.install_in_progress.get());
+    ui.ytdlp_status_label.set_text(&summary.ytdlp_line);
+    ui.update_ytdlp_btn.set_visible(summary.ytdlp_available);
+    ui.update_ytdlp_btn
+        .set_sensitive(summary.ytdlp_available && !ui.install_in_progress.get());
 }
 
 enum InstallMessage {
@@ -3409,14 +3593,64 @@ fn show_install_requirements(ui: &Rc<Ui>) {
     );
 }
 
-fn start_requirement_install(ui: &Rc<Ui>, mut commands: Vec<Command>, summary: String) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupTask {
+    Requirements,
+    UpdateYtDlp,
+}
+
+fn show_update_ytdlp(ui: &Rc<Ui>) {
+    if ui.install_in_progress.get() {
+        return;
+    }
+    let origin = ytdlp::yt_dlp_origin();
+    let privileged = unsafe { libc::geteuid() != 0 };
+    let command = match build_update_ytdlp_command(origin, privileged) {
+        Ok(command) => command,
+        Err(err) => {
+            show_error(&ui.window, "No se pudo actualizar yt-dlp", &err);
+            return;
+        }
+    };
+    let summary = format!("yt-dlp ({})", origin.label());
+    start_setup_task(ui, vec![command], summary, SetupTask::UpdateYtDlp);
+}
+
+fn start_requirement_install(ui: &Rc<Ui>, commands: Vec<Command>, summary: String) {
+    start_setup_task(ui, commands, summary, SetupTask::Requirements);
+}
+
+fn start_setup_task(
+    ui: &Rc<Ui>,
+    mut commands: Vec<Command>,
+    summary: String,
+    task: SetupTask,
+) {
     if ui.install_in_progress.replace(true) {
         return;
     }
     ui.install_req_btn.set_sensitive(false);
+    ui.update_ytdlp_btn.set_sensitive(false);
+
+    let (window_title, busy_status, busy_label, done_message, fail_prefix) = match task {
+        SetupTask::Requirements => (
+            "Instalando requisitos",
+            "Ejecutando la instalación. Escribe la contraseña si el sistema la pide.",
+            format!("Instalando {summary}"),
+            "Requisitos instalados correctamente.",
+            "La instalación no se completó",
+        ),
+        SetupTask::UpdateYtDlp => (
+            "Actualizando yt-dlp",
+            "Actualizando yt-dlp. Escribe la contraseña si el sistema la pide.",
+            format!("Actualizando {summary}"),
+            "yt-dlp se actualizó correctamente.",
+            "La actualización no se completó",
+        ),
+    };
 
     let window = gtk::Window::builder()
-        .title("Instalando requisitos")
+        .title(window_title)
         .transient_for(&ui.window)
         .modal(true)
         .default_width(680)
@@ -3430,12 +3664,10 @@ fn start_requirement_install(ui: &Rc<Ui>, mut commands: Vec<Command>, summary: S
     page.set_margin_start(20);
     page.set_margin_end(20);
 
-    let heading = page_title("Instalando requisitos");
+    let heading = page_title(window_title);
     page.append(&heading);
 
-    let status_label = gtk::Label::new(Some(
-        "Ejecutando la instalación. Escribe la contraseña si el sistema la pide.",
-    ));
+    let status_label = gtk::Label::new(Some(busy_status));
     status_label.set_xalign(0.0);
     status_label.set_wrap(true);
     status_label.add_css_class("detail-label");
@@ -3445,7 +3677,7 @@ fn start_requirement_install(ui: &Rc<Ui>, mut commands: Vec<Command>, summary: S
     let spinner = gtk::Spinner::new();
     spinner.start();
     spinner_row.append(&spinner);
-    let packages_label = gtk::Label::new(Some(&format!("Instalando {summary}")));
+    let packages_label = gtk::Label::new(Some(&busy_label));
     packages_label.set_xalign(0.0);
     packages_label.set_wrap(true);
     spinner_row.append(&packages_label);
@@ -3511,7 +3743,7 @@ fn start_requirement_install(ui: &Rc<Ui>, mut commands: Vec<Command>, summary: S
                 Err(mpsc::TryRecvError::Disconnected) => {
                     finished = Some((
                         false,
-                        "La instalación se interrumpió inesperadamente.".to_string(),
+                        "La tarea se interrumpió inesperadamente.".to_string(),
                     ));
                     break;
                 }
@@ -3524,15 +3756,18 @@ fn start_requirement_install(ui: &Rc<Ui>, mut commands: Vec<Command>, summary: S
             close_btn_c.set_sensitive(true);
             ui_p.install_in_progress.set(false);
             if success {
-                status_c.set_text("Requisitos instalados correctamente.");
+                status_c.set_text(done_message);
+                ytdlp::invalidate_yt_dlp_help_cache();
                 refresh_requirements(&ui_p);
-                let aria_available = ytdlp::aria2c_available();
-                ui_p.aria2_check.set_sensitive(aria_available);
-                if aria_available && !ui_p.aria2_check.is_active() {
-                    ui_p.aria2_check.set_active(true);
+                if task == SetupTask::Requirements {
+                    let aria_available = ytdlp::aria2c_available();
+                    ui_p.aria2_check.set_sensitive(aria_available);
+                    if aria_available && !ui_p.aria2_check.is_active() {
+                        ui_p.aria2_check.set_active(true);
+                    }
                 }
             } else {
-                status_c.set_text(&format!("La instalación no se completó: {detail}"));
+                status_c.set_text(&format!("{fail_prefix}: {detail}"));
                 refresh_requirements(&ui_p);
             }
             return gtk::glib::ControlFlow::Break;
@@ -3916,6 +4151,12 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
         "Saltar: si el archivo final existe y ffprobe lo valida, no se vuelve a descargar; si está dañado se sobrescribe una vez. Sobrescribir: se descarta el archivo existente y se descarga de nuevo desde cero con --force-overwrites.",
     ));
 
+    let notifications_check =
+        gtk::CheckButton::with_label("Mostrar notificaciones del sistema al terminar una descarga");
+    notifications_check.set_tooltip_text(Some(
+        "Avisa cuando una descarga termina o falla. No se notifica cuando el archivo ya existía y se omitió la descarga.",
+    ));
+
     opt_grid.attach(&subs_check, 0, 0, 3, 1);
     opt_grid.attach(&sublangs_label, 0, 1, 1, 1);
     opt_grid.attach(&sublangs_entry, 1, 1, 2, 1);
@@ -3932,9 +4173,27 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     opt_grid.attach(&extra_entry, 1, 10, 2, 1);
     opt_grid.attach(&existing_label, 0, 11, 1, 1);
     opt_grid.attach(&existing_dd, 1, 11, 2, 1);
+    opt_grid.attach(&notifications_check, 0, 12, 3, 1);
 
     card.append(&opt_grid);
     page.append(&card);
+
+    let maintenance = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    maintenance.add_css_class("card");
+    maintenance.set_margin_top(12);
+    maintenance.append(&section_title("Mantenimiento"));
+    let ytdlp_status_label = muted_label("yt-dlp: comprobando…");
+    maintenance.append(&ytdlp_status_label);
+    let update_note = muted_label(
+        "Actualiza yt-dlp según cómo esté instalado: con pipx, con su actualizador propio o con el gestor de paquetes del sistema. La ventana mostrará el progreso y el resultado.",
+    );
+    maintenance.append(&update_note);
+    let update_ytdlp_btn = gtk::Button::with_label("Actualizar yt-dlp");
+    style_secondary(&update_ytdlp_btn);
+    update_ytdlp_btn.set_halign(gtk::Align::Start);
+    update_ytdlp_btn.set_tooltip_text(Some("Actualizar yt-dlp a la última versión disponible"));
+    maintenance.append(&update_ytdlp_btn);
+    page.append(&maintenance);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.set_halign(gtk::Align::End);
@@ -3964,6 +4223,9 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.conn_spin = Some(conn_spin);
     ui_builder.concurrent_spin = Some(concurrent_spin);
     ui_builder.existing_dd = Some(existing_dd);
+    ui_builder.notifications_check = Some(notifications_check);
+    ui_builder.ytdlp_status_label = Some(ytdlp_status_label);
+    ui_builder.update_ytdlp_btn = Some(update_ytdlp_btn);
     ui_builder.extra_entry = Some(extra_entry);
     ui_builder.settings_close_btn = Some(close_btn);
     ui_builder.settings_window = Some(window.clone());
@@ -4217,6 +4479,9 @@ fn build_ui(app: &gtk::Application) {
         extra_entry: builder.extra_entry.take().unwrap(),
         concurrent_spin: builder.concurrent_spin.take().unwrap(),
         existing_dd: builder.existing_dd.take().unwrap(),
+        notifications_check: builder.notifications_check.take().unwrap(),
+        ytdlp_status_label: builder.ytdlp_status_label.take().unwrap(),
+        update_ytdlp_btn: builder.update_ytdlp_btn.take().unwrap(),
         cookies_entry: builder.cookies_entry.take().unwrap(),
         browser_dd: builder.browser_dd.take().unwrap(),
         profile_entry: builder.profile_entry.take().unwrap(),
@@ -4263,6 +4528,22 @@ fn build_ui(app: &gtk::Application) {
             show_install_requirements(&ui_c);
         });
     }
+    {
+        let ui_c = ui.clone();
+        ui.update_ytdlp_btn.connect_clicked(move |_| {
+            show_update_ytdlp(&ui_c);
+        });
+    }
+    {
+        use gtk::gio::prelude::ActionMapExt;
+        let window_c = window.clone();
+        let focus_action = gtk::gio::SimpleAction::new("focus", None);
+        focus_action.connect_activate(move |_, _| {
+            window_c.unminimize();
+            window_c.present();
+        });
+        app.add_action(&focus_action);
+    }
 
     // Apply loaded settings to widgets.
     let settings = Settings::load();
@@ -4285,6 +4566,7 @@ fn build_ui(app: &gtk::Application) {
         .set_value(settings.max_concurrent.clamp(1, 10) as f64);
     ui.existing_dd
         .set_selected(settings.existing_file_policy.index());
+    ui.notifications_check.set_active(settings.notifications);
     ui.cookies_entry.set_text(&settings.cookies_file);
     ui.browser_dd
         .set_selected(settings.browser_index.min(BROWSER_LABELS.len() as u32 - 1));
@@ -4321,6 +4603,7 @@ fn build_ui(app: &gtk::Application) {
             &ui.sponsor_check,
             &ui.playlist_check,
             &ui.aria2_check,
+            &ui.notifications_check,
         ];
         for check in checks {
             wire_live_toggle(check, &ui, &state);
@@ -4833,4 +5116,73 @@ fn main() {
         .build();
     app.connect_activate(build_ui);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_channel() -> (Sender<InstallMessage>, mpsc::Receiver<InstallMessage>) {
+        mpsc::channel()
+    }
+
+    #[test]
+    fn builds_notification_content_for_success_and_error() {
+        let (heading, body) = notification_content(
+            "Título",
+            "https://ejemplo/v",
+            "Audio Opus (mejor)",
+            true,
+            "",
+        );
+        assert_eq!(heading, "Descarga completada");
+        assert_eq!(body, "Título · Audio Opus (mejor)");
+
+        let (heading, body) = notification_content(
+            "",
+            "https://ejemplo/v",
+            "",
+            false,
+            "ERROR: fallo de prueba",
+        );
+        assert_eq!(heading, "Error en la descarga");
+        assert_eq!(body, "https://ejemplo/v · fallo de prueba");
+    }
+
+    #[test]
+    fn runs_setup_command_and_streams_output() {
+        let (tx, rx) = test_channel();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "echo linea-uno; echo linea-dos >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut commands = vec![command];
+        run_install_command(&mut commands, &tx).unwrap();
+        drop(tx);
+        let lines: Vec<String> = rx
+            .try_iter()
+            .filter_map(|message| match message {
+                InstallMessage::Line(line) => Some(line),
+                InstallMessage::Done { .. } => None,
+            })
+            .collect();
+        assert!(lines.iter().any(|line| line.contains("linea-uno")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("linea-dos")), "{lines:?}");
+    }
+
+    #[test]
+    fn reports_setup_command_failure_code() {
+        let (tx, _rx) = test_channel();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exit 3"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut commands = vec![command];
+        let err = run_install_command(&mut commands, &tx).unwrap_err();
+        assert!(err.contains("código 3"), "{err}");
+    }
 }

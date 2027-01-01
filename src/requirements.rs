@@ -1,4 +1,4 @@
-use crate::ytdlp::command_exists;
+use crate::ytdlp::{YtDlpOrigin, command_exists, resolve_yt_dlp};
 use std::process::{Command, Stdio};
 
 pub const ALL_TOOLS: [&str; 5] = ["yt-dlp", "ffmpeg", "ffprobe", "node", "aria2c"];
@@ -197,6 +197,106 @@ pub fn build_pipx_inject_command(modules: &[&str]) -> Result<Command, String> {
     Ok(cmd)
 }
 
+pub fn build_system_update_command(
+    manager: PackageManager,
+    privileged: bool,
+) -> Result<Command, String> {
+    if privileged && !command_exists("pkexec") {
+        return Err(
+            "No se encontró pkexec (polkit) para pedir permisos de administrador.".to_string(),
+        );
+    }
+    let (program, args): (&str, Vec<String>) = match manager {
+        PackageManager::Apt => (
+            "sh",
+            vec![
+                "-c".to_string(),
+                "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade yt-dlp".to_string(),
+            ],
+        ),
+        PackageManager::Dnf => (
+            "dnf",
+            ["upgrade", "-y", "yt-dlp"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+        PackageManager::Pacman => (
+            "pacman",
+            ["-S", "--noconfirm", "yt-dlp"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+        PackageManager::Zypper => (
+            "zypper",
+            ["--non-interactive", "update", "yt-dlp"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
+    };
+    let mut command = if privileged {
+        let mut cmd = Command::new("pkexec");
+        cmd.arg(program);
+        cmd.args(&args);
+        cmd
+    } else {
+        let mut cmd = Command::new(program);
+        cmd.args(&args);
+        cmd
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+pub fn build_update_ytdlp_command(
+    origin: YtDlpOrigin,
+    privileged: bool,
+) -> Result<Command, String> {
+    match origin {
+        YtDlpOrigin::Pipx => {
+            if !command_exists("pipx") {
+                return Err(
+                    "No se encontró pipx para actualizar yt-dlp. Instala pipx o actualiza yt-dlp manualmente.".to_string(),
+                );
+            }
+            let mut cmd = Command::new("pipx");
+            cmd.args(["upgrade", "yt-dlp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            Ok(cmd)
+        }
+        YtDlpOrigin::Standalone => {
+            let executable = resolve_yt_dlp();
+            if !executable.is_file() {
+                return Err(
+                    "No se encontró el ejecutable de yt-dlp para actualizarlo.".to_string(),
+                );
+            }
+            let mut cmd = Command::new(executable);
+            cmd.arg("-U")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            Ok(cmd)
+        }
+        YtDlpOrigin::System => {
+            let manager = PackageManager::detect().ok_or_else(|| {
+                "No se detectó el gestor de paquetes para actualizar yt-dlp. Actualízalo manualmente con el gestor del sistema.".to_string()
+            })?;
+            build_system_update_command(manager, privileged)
+        }
+        YtDlpOrigin::Unknown => Err(
+            "No se pudo determinar cómo se instaló yt-dlp. Actualízalo manualmente con `pipx upgrade yt-dlp` o con el gestor de paquetes del sistema, o reinstálalo con pipx.".to_string(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +378,63 @@ mod tests {
     #[test]
     fn rejects_empty_package_list() {
         assert!(build_install_command(PackageManager::Pacman, &[], false).is_err());
+    }
+
+    #[test]
+    fn builds_pipx_update_command() {
+        if !command_exists("pipx") {
+            return;
+        }
+        let cmd = build_update_ytdlp_command(YtDlpOrigin::Pipx, false).unwrap();
+        assert_eq!(cmd.get_program(), "pipx");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["upgrade", "yt-dlp"]);
+    }
+
+    #[test]
+    fn builds_standalone_update_command() {
+        if !resolve_yt_dlp().is_file() {
+            return;
+        }
+        let cmd = build_update_ytdlp_command(YtDlpOrigin::Standalone, false).unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["-U"]);
+    }
+
+    #[test]
+    fn builds_system_update_command_for_each_manager() {
+        for manager in [
+            PackageManager::Apt,
+            PackageManager::Dnf,
+            PackageManager::Pacman,
+            PackageManager::Zypper,
+        ] {
+            let cmd = build_system_update_command(manager, false).unwrap();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            assert!(
+                args.iter().any(|arg| arg == "yt-dlp" || arg.contains("yt-dlp")),
+                "{manager:?}: {args:?}"
+            );
+        }
+        let apt = build_system_update_command(PackageManager::Apt, false).unwrap();
+        let args: Vec<String> = apt
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert!(args[1].contains("--only-upgrade yt-dlp"), "{args:?}");
+    }
+
+    #[test]
+    fn rejects_unknown_ytdlp_origin_for_update() {
+        assert!(build_update_ytdlp_command(YtDlpOrigin::Unknown, false).is_err());
     }
 }

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 pub const REQUIRED_PYTHON_MODULES: [&str; 2] = ["mutagen", "secretstorage"];
 pub const EXTRA_PYTHON_MODULES: [&str; 7] = [
@@ -586,18 +586,33 @@ pub fn aria2c_available() -> bool {
         .unwrap_or(false)
 }
 
-fn yt_dlp_help_text() -> Option<&'static str> {
-    static HELP: OnceLock<Option<String>> = OnceLock::new();
-    HELP.get_or_init(|| {
-        Command::new(resolve_yt_dlp())
-            .arg("--help")
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
-            .filter(|text| !text.trim().is_empty())
-    })
-    .as_deref()
+static YT_DLP_HELP: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+fn load_yt_dlp_help_text() -> Option<String> {
+    Command::new(resolve_yt_dlp())
+        .arg("--help")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn with_yt_dlp_help<T>(f: impl FnOnce(Option<&str>) -> T) -> T {
+    let mut guard = YT_DLP_HELP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(load_yt_dlp_help_text());
+    }
+    f(guard.as_ref().and_then(|help| help.as_deref()))
+}
+
+pub fn invalidate_yt_dlp_help_cache() {
+    let mut guard = YT_DLP_HELP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
 }
 
 fn help_supports_option(help: &str, option: &str) -> bool {
@@ -607,9 +622,7 @@ fn help_supports_option(help: &str, option: &str) -> bool {
 }
 
 pub fn yt_dlp_supports_option(option: &str) -> bool {
-    yt_dlp_help_text()
-        .map(|help| help_supports_option(help, option))
-        .unwrap_or(false)
+    with_yt_dlp_help(|help| help.map(|help| help_supports_option(help, option)).unwrap_or(false))
 }
 
 pub fn yt_dlp_missing_capabilities() -> Vec<&'static str> {
