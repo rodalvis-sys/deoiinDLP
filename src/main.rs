@@ -640,13 +640,16 @@ fn show_error(parent: &impl IsA<gtk::Window>, message: &str, detail: &str) {
 }
 
 fn show_error_details(parent: &impl IsA<gtk::Window>, title: &str, error: &str) {
-    let win = gtk::Window::builder()
+    let mut builder = gtk::Window::builder()
         .title("Detalles del error")
         .transient_for(parent)
         .modal(true)
         .default_width(760)
-        .default_height(520)
-        .build();
+        .default_height(520);
+    if let Some(app) = parent.upcast_ref::<gtk::Window>().application() {
+        builder = builder.application(&app);
+    }
+    let win = builder.build();
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     root.add_css_class("app-root");
