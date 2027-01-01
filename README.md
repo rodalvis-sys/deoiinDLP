@@ -24,8 +24,13 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 
 ## Funciones
 
-- **Video o audio**: mejor calidad en MP4, 1080p, 720p, 480p, 360p, MP3 192/320 kbps, M4A, Opus y FLAC.
-- **Varios enlaces a la vez**: uno por línea, con cola y descargas simultáneas configurables (2 por defecto).
+- **Video o audio**: mejor calidad en MP4 (y MKV), 1080p, 720p, 480p, 360p, **1440p**, **2160p**, MP3 192/320 kbps, M4A, Opus y FLAC.
+- **Varios enlaces a la vez**: uno por línea, con cola y descargas simultáneas configurables (2 por defecto). También se pueden **arrastrar y soltar** enlaces o pegarlos desde el portapapeles con **Pegar enlaces**.
+- **Selección de videos de una lista**: al expandir una lista se abre una ventana con casillas para elegir qué videos descargar (con botones para seleccionar todo o quitar la selección) antes de encolarlos.
+- **Nombre, recorte y capítulos**: en Configuración se define la plantilla de nombre de archivo de `yt-dlp` (por ejemplo `%(uploader)s - %(title)s.%(ext)s`), un rango de recorte con `--download-sections` y la opción de separar en archivos por capítulos (`--split-chapters`, usando `%(section_number)02d` y `%(section_title)s`).
+- **Límite de velocidad**: control numérico en Configuración que se traduce en `--limit-rate` (KiB/s; 0 lo desactiva).
+- **Descargas programadas**: la ventana de añadir descarga permite indicar fecha y hora; el trabajo queda como **Programada** en la cola y empieza automáticamente al llegar el momento, incluso tras reiniciar la app.
+- **Suscripciones**: la pestaña **Suscripciones** vigila canales o listas cada cierto número de horas. La primera comprobación registra los videos existentes sin descargarlos; las siguientes ponen en cola solo los nuevos, en una carpeta con el nombre de la suscripción y con la configuración actual. Se pueden activar, desactivar, comprobar a mano o eliminar.
 - **Formato específico**: campo para indicar un ID de formato de `yt-dlp` (por ejemplo `137+140`).
 - **Ver formatos disponibles**: analiza el enlace y muestra una tabla con IDs, resolución, códecs y tamaños.
 - **Metadatos y subtítulos por defecto**:
@@ -47,7 +52,7 @@ Descargador de video y audio para Linux, con interfaz gráfica GTK4 escrita en R
 - **Listas de reproducción**: los enlaces de lista se expanden con `yt-dlp --flat-playlist` y cada elemento entra como un trabajo independiente en la cola, guardándose dentro de una subcarpeta con el nombre de la lista. En la lista de descargas los elementos de una misma lista se agrupan bajo un encabezado que se puede expandir o contraer; las descargas sueltas permanecen independientes. Los listados largos se procesan por separado y respetan las descargas simultáneas configuradas.
 - **Configuración en caliente**: las opciones avanzadas (subtítulos, miniatura, metadatos, localización al español, SponsorBlock, aria2c, conexiones, descargas simultáneas, ID de formato, argumentos adicionales, qué hacer si el archivo ya existe y notificaciones al terminar) viven en una ventana de Configuración accesible con la tuerquita de la barra superior. Los cambios se guardan y se aplican a la cola actual: las descargas simultáneas empiezan a usarse de inmediato y los trabajos pendientes o pausados toman las nuevas opciones.
 - **Opciones de `yt-dlp`**: SponsorBlock y un campo de argumentos adicionales para cualquier opción no expuesta en la interfaz.
-- **Configuración persistente** en `~/.config/deoiindlp/settings.json`.
+- **Configuración persistente** en `~/.config/deoiindlp/settings.json`; las suscripciones se guardan en `~/.local/state/deoiindlp/subscriptions.json`.
 
 ## Requisitos
 
@@ -140,7 +145,7 @@ Los artefactos y las firmas se guardan en `dist/`. Los scripts verifican con `ld
 
 1. En la pestaña **Descargar**, pulsa **Añadir descarga**.
 2. Pega uno o varios enlaces, elige la carpeta de destino y el formato (video o audio).
-3. Opcionalmente, pulsa la tuerquita **Configuración** de la barra superior para ajustar subtítulos, miniatura, metadatos, el uso de título y miniatura en español de YouTube, SponsorBlock, aria2c, descargas simultáneas, qué hacer si el archivo ya existe, notificaciones al terminar o argumentos de `yt-dlp`, o pulsa **Actualizar yt-dlp** en Mantenimiento; los cambios se guardan y afectan a la cola actual. Un enlace de lista de reproducción siempre se expande elemento por elemento y aparece agrupado con un encabezado que se puede expandir o contraer; la casilla de lista solo controla si un enlace de video que pertenece a una lista debe encolar toda la lista.
+3. Opcionalmente, pulsa la tuerquita **Configuración** de la barra superior para ajustar subtítulos, miniatura, metadatos, el uso de título y miniatura en español de YouTube, SponsorBlock, aria2c, descargas simultáneas, qué hacer si el archivo ya existe, notificaciones al terminar, plantilla de nombre, recorte, capítulos, límite de velocidad o argumentos de `yt-dlp`, o pulsa **Actualizar yt-dlp** en Mantenimiento; los cambios se guardan y afectan a la cola actual. Un enlace de lista de reproducción se expande elemento por elemento mostrando una ventana con casillas para elegir los videos y aparece agrupado con un encabezado que se puede expandir o contraer; la casilla de lista solo controla si un enlace de video que pertenece a una lista debe expandir toda la lista.
 4. Si el sitio pide iniciar sesión, configura las cookies en la pestaña **Galletas**.
 5. Pulsa **Descargar** en la ventana de añadir descarga. La ventana se cierra y la descarga aparece en la lista de la pestaña **Descargar**.
 

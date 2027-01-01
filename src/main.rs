@@ -1,6 +1,8 @@
 mod cookies;
 mod history;
 mod requirements;
+mod schedule;
+mod subscriptions;
 mod ytdlp;
 
 use gtk::prelude::*;
@@ -11,6 +13,7 @@ use requirements::{
     PackageManager, build_install_command, build_pipx_inject_command, build_update_ytdlp_command,
     missing_tools,
 };
+use subscriptions::SubscriptionsStore;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,9 +25,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ytdlp::{
-    BROWSER_LABELS, DownloadRequest, ExistingFilePolicy, FormatReport, Preset, ProgressUpdate,
-    analyze_formats, browser_key, expanded_aria2c_path_env, format_eta, human_bytes,
-    parse_aria2c_progress, parse_progress, split_extra_args, yt_dlp_version,
+    BROWSER_LABELS, DEFAULT_OUTPUT_TEMPLATE, DownloadRequest, ExistingFilePolicy, FormatReport,
+    Preset, ProgressUpdate, analyze_formats, browser_key, expanded_aria2c_path_env, format_eta,
+    human_bytes, parse_aria2c_progress, parse_progress, split_extra_args, yt_dlp_version,
 };
 
 const APP_TITLE: &str = "deoiinDLP";
@@ -303,6 +306,11 @@ struct Settings {
     max_concurrent: u32,
     existing_file_policy: ExistingFilePolicy,
     notifications: bool,
+    filename_template: String,
+    split_chapters: bool,
+    trim_start: String,
+    trim_end: String,
+    rate_limit_kib: u32,
 }
 
 impl Default for Settings {
@@ -332,6 +340,11 @@ impl Default for Settings {
             max_concurrent: 2,
             existing_file_policy: ExistingFilePolicy::Skip,
             notifications: true,
+            filename_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            split_chapters: false,
+            trim_start: String::new(),
+            trim_end: String::new(),
+            rate_limit_kib: 0,
         }
     }
 }
@@ -476,6 +489,8 @@ struct AppState {
     pending_expansions: usize,
     history: History,
     settings: Settings,
+    subscriptions: SubscriptionsStore,
+    subscription_checks: HashSet<u64>,
     sender: Sender<Event>,
 }
 
@@ -520,6 +535,7 @@ enum Event {
         cookies_browser: Option<String>,
         extra_args: Vec<String>,
         has_node: bool,
+        scheduled_at: Option<i64>,
     },
     RestoredPlaylist {
         template: PendingJob,
@@ -537,6 +553,10 @@ enum Event {
         job_id: Option<u64>,
         ok: bool,
     },
+    SubscriptionChecked {
+        id: u64,
+        result: Result<ytdlp::PlaylistExpansion, String>,
+    },
 }
 
 struct Ui {
@@ -544,6 +564,7 @@ struct Ui {
     stack: gtk::Stack,
     nav_download: gtk::Button,
     nav_history: gtk::Button,
+    nav_subscriptions: gtk::Button,
     nav_cookies: gtk::Button,
     url_view: gtk::TextView,
     dest_entry: gtk::Entry,
@@ -562,8 +583,23 @@ struct Ui {
     concurrent_spin: gtk::SpinButton,
     existing_dd: gtk::DropDown,
     notifications_check: gtk::CheckButton,
+    filename_entry: gtk::Entry,
+    split_chapters_check: gtk::CheckButton,
+    trim_start_entry: gtk::Entry,
+    trim_end_entry: gtk::Entry,
+    rate_spin: gtk::SpinButton,
+    schedule_check: gtk::CheckButton,
+    schedule_date_entry: gtk::Entry,
+    schedule_time_entry: gtk::Entry,
+    paste_btn: gtk::Button,
     ytdlp_status_label: gtk::Label,
     update_ytdlp_btn: gtk::Button,
+    subs_url_entry: gtk::Entry,
+    subs_name_entry: gtk::Entry,
+    subs_interval_spin: gtk::SpinButton,
+    subs_add_btn: gtk::Button,
+    subs_list: gtk::ListBox,
+    subs_empty: gtk::Label,
     cookies_entry: gtk::Entry,
     browser_dd: gtk::DropDown,
     profile_entry: gtk::Entry,
@@ -606,6 +642,7 @@ impl Ui {
         let entries = [
             (&self.nav_download, "download"),
             (&self.nav_history, "history"),
+            (&self.nav_subscriptions, "subscriptions"),
             (&self.nav_cookies, "cookies"),
         ];
         for (button, key) in entries {
@@ -623,11 +660,260 @@ impl Ui {
     }
 }
 
+fn append_urls_to_view(ui: &Rc<Ui>, incoming: &str) -> bool {
+    let existing = ui.urls().join("\n");
+    let merged = ytdlp::merge_url_text(&existing, incoming);
+    if merged == existing {
+        return false;
+    }
+    ui.url_view.buffer().set_text(&merged);
+    true
+}
+
+fn paste_urls_from_clipboard(ui: &Rc<Ui>) {
+    let Some(display) = gtk::gdk::Display::default() else {
+        show_error(
+            &ui.add_window,
+            "Portapapeles no disponible",
+            "No se pudo acceder al portapapeles del sistema.",
+        );
+        return;
+    };
+    let clipboard = display.clipboard();
+    let ui_c = ui.clone();
+    clipboard.read_text_async(None::<&gtk::gio::Cancellable>, move |result| match result {
+        Ok(Some(text)) => {
+            if !append_urls_to_view(&ui_c, text.as_str())
+                && ytdlp::extract_urls_from_text(text.as_str()).is_empty()
+            {
+                show_error(
+                    &ui_c.add_window,
+                    "Sin enlaces en el portapapeles",
+                    "Copia el enlace de un video o lista y vuelve a pulsar «Pegar enlaces».",
+                );
+            }
+        }
+        Ok(None) => {
+            show_error(
+                &ui_c.add_window,
+                "Portapapeles vacío",
+                "Copia el enlace de un video o lista y vuelve a pulsar «Pegar enlaces».",
+            );
+        }
+        Err(err) => {
+            show_error(
+                &ui_c.add_window,
+                "No se pudo leer el portapapeles",
+                &err.to_string(),
+            );
+        }
+    });
+}
+
+fn attach_url_drop_target(widget: &impl IsA<gtk::Widget>, ui: &Rc<Ui>, open_add: bool) {
+    let target = gtk::DropTarget::new(gtk::glib::Type::STRING, gtk::gdk::DragAction::COPY);
+    let ui_c = ui.clone();
+    target.connect_drop(move |_, value, _, _| {
+        let Ok(text) = value.get::<String>() else {
+            return false;
+        };
+        if !append_urls_to_view(&ui_c, &text) && ytdlp::extract_urls_from_text(&text).is_empty() {
+            return false;
+        }
+        if open_add && !ui_c.add_window.is_visible() {
+            ui_c.add_window.present();
+        }
+        true
+    });
+    widget.add_controller(target);
+}
+
 fn escape_markup(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn show_playlist_selection_window(
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    title: &str,
+    entries: Vec<ytdlp::PlaylistEntry>,
+    template: DownloadRequest,
+    preset: Preset,
+    folder: PathBuf,
+) {
+    let clean_title = ytdlp::sanitize_folder_name(title);
+    let window = gtk::Window::builder()
+        .title("Seleccionar videos")
+        .transient_for(&ui.window)
+        .modal(true)
+        .default_width(620)
+        .default_height(560)
+        .build();
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    outer.set_margin_top(18);
+    outer.set_margin_bottom(18);
+    outer.set_margin_start(18);
+    outer.set_margin_end(18);
+
+    let heading = gtk::Label::new(Some(&format!(
+        "Selecciona los videos de «{}» ({} en la lista)",
+        clean_title,
+        entries.len()
+    )));
+    heading.set_xalign(0.0);
+    heading.add_css_class("section-title");
+    outer.append(&heading);
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let select_all_btn = gtk::Button::with_label("Seleccionar todo");
+    style_secondary(&select_all_btn);
+    let select_none_btn = gtk::Button::with_label("Quitar selección");
+    style_secondary(&select_none_btn);
+    let count_label = gtk::Label::new(None);
+    count_label.set_xalign(1.0);
+    count_label.set_hexpand(true);
+    count_label.add_css_class("muted");
+    toolbar.append(&select_all_btn);
+    toolbar.append(&select_none_btn);
+    toolbar.append(&count_label);
+    outer.append(&toolbar);
+
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list.add_css_class("boxed-list");
+    let mut checks: Vec<gtk::CheckButton> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let label = if entry.channel.trim().is_empty() {
+            entry.title.clone()
+        } else {
+            format!("{} — {}", entry.title, entry.channel.trim())
+        };
+        let check = gtk::CheckButton::with_label(&label);
+        check.set_active(true);
+        check.set_tooltip_text(Some(&entry.url));
+        check.set_margin_top(4);
+        check.set_margin_bottom(4);
+        check.set_margin_start(6);
+        check.set_margin_end(6);
+        list.append(&check);
+        checks.push(check);
+    }
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    scroll.set_child(Some(&list));
+    outer.append(&scroll);
+
+    let checks = Rc::new(checks);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancelar");
+    style_secondary(&cancel_btn);
+    let confirm_btn = gtk::Button::with_label("Descargar seleccionados");
+    confirm_btn.add_css_class("primary");
+    confirm_btn.set_size_request(220, 44);
+    actions.append(&cancel_btn);
+    actions.append(&confirm_btn);
+    outer.append(&actions);
+    window.set_child(Some(&outer));
+
+    let update_count = {
+        let checks = checks.clone();
+        let count_label = count_label.clone();
+        let confirm_btn = confirm_btn.clone();
+        move || {
+            let selected = checks.iter().filter(|c| c.is_active()).count();
+            count_label.set_text(&format!("{selected} de {} seleccionados", checks.len()));
+            confirm_btn.set_sensitive(selected > 0);
+            confirm_btn.set_label(&format!("Descargar seleccionados ({selected})"));
+        }
+    };
+    let update_count = Rc::new(update_count);
+    for check in checks.iter() {
+        let update_c = update_count.clone();
+        check.connect_toggled(move |_| update_c());
+    }
+    {
+        let checks_c = checks.clone();
+        let update_c = update_count.clone();
+        select_all_btn.connect_clicked(move |_| {
+            for check in checks_c.iter() {
+                check.set_active(true);
+            }
+            update_c();
+        });
+    }
+    {
+        let checks_c = checks.clone();
+        let update_c = update_count.clone();
+        select_none_btn.connect_clicked(move |_| {
+            for check in checks_c.iter() {
+                check.set_active(false);
+            }
+            update_c();
+        });
+    }
+    {
+        let window_c = window.clone();
+        cancel_btn.connect_clicked(move |_| {
+            window_c.close();
+        });
+    }
+    {
+        let entries = Rc::new(entries);
+        let checks_c = checks.clone();
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        let window_c = window.clone();
+        let template_c = template;
+        let folder_c = folder;
+        let title_c = clean_title;
+        confirm_btn.connect_clicked(move |_| {
+            let selected: Vec<ytdlp::PlaylistEntry> = entries
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| checks_c[*index].is_active())
+                .map(|(_, entry)| entry.clone())
+                .collect();
+            if selected.is_empty() {
+                return;
+            }
+            let group_id = {
+                let mut st = state_c.borrow_mut();
+                st.next_group_id += 1;
+                st.next_group_id
+            };
+            let destination = folder_c.to_string_lossy().to_string();
+            for entry in selected {
+                let mut job = new_pending_job(
+                    &state_c,
+                    entry.url,
+                    &template_c,
+                    preset,
+                    destination.clone(),
+                );
+                job.group_id = group_id;
+                job.group_title = title_c.clone();
+                register_job(
+                    &ui_c,
+                    &state_c,
+                    job,
+                    false,
+                    entry.title,
+                    entry.channel,
+                );
+            }
+            pump_queue(&ui_c, &state_c);
+            window_c.close();
+        });
+    }
+    window.present();
+    update_count();
 }
 
 fn show_error(parent: &impl IsA<gtk::Window>, message: &str, detail: &str) {
@@ -985,6 +1271,72 @@ fn cookies_file_value(settings: &Settings) -> Option<PathBuf> {
     }
 }
 
+fn prepare_cookies_for_settings(
+    settings: &Settings,
+) -> Result<(Option<PathBuf>, Option<String>), String> {
+    let cookies_file = match cookies_file_value(settings) {
+        Some(path) => Some(prepare_cookies_file(&path)?),
+        None => None,
+    };
+    let cookies_browser = if cookies_file.is_some() {
+        None
+    } else {
+        cookies_browser_value(settings)
+    };
+    Ok((cookies_file, cookies_browser))
+}
+
+fn build_request_template(
+    settings: &Settings,
+    destination: PathBuf,
+    preset: Preset,
+    cookies_file: Option<PathBuf>,
+    cookies_browser: Option<String>,
+    extra_args: Vec<String>,
+    has_node: bool,
+    playlist: bool,
+    scheduled_at: Option<i64>,
+) -> DownloadRequest {
+    DownloadRequest {
+        urls: Vec::new(),
+        destination,
+        preset,
+        cookies_file,
+        cookies_browser,
+        use_aria2c: settings.use_aria2c,
+        aria2c_connections: settings.aria2c_connections,
+        sponsorblock: settings.sponsorblock,
+        subtitles: settings.subtitles,
+        thumbnail: settings.thumbnail,
+        embed_metadata: settings.embed_metadata,
+        localized_metadata: settings.localized_metadata,
+        existing_file_policy: settings.existing_file_policy,
+        playlist,
+        sub_langs: settings.sub_langs.clone(),
+        format_override: if settings.format_override.is_empty() {
+            None
+        } else {
+            Some(settings.format_override.clone())
+        },
+        extra_args: extra_args.to_vec(),
+        title_file: PathBuf::new(),
+        path_file: PathBuf::new(),
+        meta_file: PathBuf::new(),
+        thumb_file: PathBuf::new(),
+        has_node,
+        output_template: if settings.filename_template.trim().is_empty() {
+            DEFAULT_OUTPUT_TEMPLATE.to_string()
+        } else {
+            settings.filename_template.trim().to_string()
+        },
+        split_chapters: settings.split_chapters,
+        trim_start: settings.trim_start.clone(),
+        trim_end: settings.trim_end.clone(),
+        rate_limit_kib: settings.rate_limit_kib,
+        scheduled_at,
+    }
+}
+
 fn collect_settings(ui: &Ui) -> Settings {
     Settings {
         destination: ui.dest_entry.text().trim().to_string(),
@@ -1006,6 +1358,11 @@ fn collect_settings(ui: &Ui) -> Settings {
         max_concurrent: ui.concurrent_spin.value_as_int().clamp(1, 10) as u32,
         existing_file_policy: ExistingFilePolicy::from_index(ui.existing_dd.selected()),
         notifications: ui.notifications_check.is_active(),
+        filename_template: ui.filename_entry.text().trim().to_string(),
+        split_chapters: ui.split_chapters_check.is_active(),
+        trim_start: ui.trim_start_entry.text().trim().to_string(),
+        trim_end: ui.trim_end_entry.text().trim().to_string(),
+        rate_limit_kib: ui.rate_spin.value_as_int().max(0) as u32,
     }
 }
 
@@ -1026,6 +1383,11 @@ fn apply_settings_to_job_request(request: &mut DownloadRequest, settings: &Setti
     request.extra_args = split_extra_args(&settings.extra_args);
     request.has_node = ytdlp::node_supported();
     request.existing_file_policy = settings.existing_file_policy;
+    request.output_template = settings.filename_template.clone();
+    request.split_chapters = settings.split_chapters;
+    request.trim_start = settings.trim_start.clone();
+    request.trim_end = settings.trim_end.clone();
+    request.rate_limit_kib = settings.rate_limit_kib;
 }
 
 fn apply_ui_settings(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
@@ -2294,13 +2656,28 @@ fn register_job(
             "video-x-generic-symbolic",
         );
     }
-    let status = if paused { "En pausa" } else { "En cola" };
-    let detail = if paused {
-        "Descarga pausada"
+    let scheduled_future = if paused {
+        None
     } else {
-        "Esperando turno…"
+        job.request
+            .scheduled_at
+            .filter(|timestamp| !schedule::is_due(Some(*timestamp), schedule::local_now()))
     };
-    widgets.detail_label.set_text(detail);
+    let status = if paused {
+        "En pausa"
+    } else if scheduled_future.is_some() {
+        "Programada"
+    } else {
+        "En cola"
+    };
+    let detail = if paused {
+        "Descarga pausada".to_string()
+    } else if let Some(timestamp) = scheduled_future {
+        format!("Programada para {}", schedule::format_local_datetime(timestamp))
+    } else {
+        "Esperando turno…".to_string()
+    };
+    widgets.detail_label.set_text(&detail);
     let status_line = if channel.trim().is_empty() {
         status.to_string()
     } else {
@@ -2856,7 +3233,15 @@ fn pump_queue(_ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
             if st.running >= max_concurrent {
                 return;
             }
-            let Some(job) = st.pending.pop_front() else {
+            let now = schedule::local_now();
+            let due_position = st
+                .pending
+                .iter()
+                .position(|pending| schedule::is_due(pending.request.scheduled_at, now));
+            let Some(position) = due_position else {
+                return;
+            };
+            let Some(job) = st.pending.remove(position) else {
                 return;
             };
             st.running += 1;
@@ -3139,6 +3524,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
             cookies_browser,
             extra_args,
             has_node,
+            scheduled_at,
         } => {
             let mut error: Option<String> = None;
             match result {
@@ -3148,61 +3534,26 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                     if let Err(err) = std::fs::create_dir_all(&folder) {
                         error = Some(format!("No se pudo crear la carpeta de la lista: {err}"));
                     } else {
-                        let destination = folder.to_string_lossy().to_string();
-                        let group_title = ytdlp::sanitize_folder_name(&expansion.title);
-                        let group_id = {
-                            let mut st = state.borrow_mut();
-                            st.next_group_id += 1;
-                            st.next_group_id
-                        };
-                        let template = DownloadRequest {
-                            urls: Vec::new(),
-                            destination: folder,
+                        let template = build_request_template(
+                            &settings,
+                            folder.clone(),
                             preset,
                             cookies_file,
                             cookies_browser,
-                            use_aria2c: settings.use_aria2c,
-                            aria2c_connections: settings.aria2c_connections,
-                            sponsorblock: settings.sponsorblock,
-                            subtitles: settings.subtitles,
-                            thumbnail: settings.thumbnail,
-                            embed_metadata: settings.embed_metadata,
-                            localized_metadata: settings.localized_metadata,
-                            existing_file_policy: settings.existing_file_policy,
-                            playlist: false,
-                            sub_langs: settings.sub_langs.clone(),
-                            format_override: if settings.format_override.is_empty() {
-                                None
-                            } else {
-                                Some(settings.format_override.clone())
-                            },
-                            extra_args: extra_args.clone(),
-                            title_file: PathBuf::new(),
-                            path_file: PathBuf::new(),
-                            meta_file: PathBuf::new(),
-                            thumb_file: PathBuf::new(),
+                            extra_args,
                             has_node,
-                        };
-                        for entry in expansion.entries {
-                            let mut job = new_pending_job(
-                                state,
-                                entry.url,
-                                &template,
-                                preset,
-                                destination.clone(),
-                            );
-                            job.group_id = group_id;
-                            job.group_title = group_title.clone();
-                            register_job(
-                                ui,
-                                state,
-                                job,
-                                false,
-                                entry.title,
-                                entry.channel,
-                            );
-                        }
-                        pump_queue(ui, state);
+                            false,
+                            scheduled_at,
+                        );
+                        show_playlist_selection_window(
+                            ui,
+                            state,
+                            &expansion.title,
+                            expansion.entries,
+                            template,
+                            preset,
+                            folder,
+                        );
                     }
                 }
                 Err(err) => error = Some(err),
@@ -3275,6 +3626,38 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
                 pump_queue(ui, state);
             }
         },
+        Event::SubscriptionChecked { id, result } => {
+            let now = schedule::local_now();
+            let mut new_entries = Vec::new();
+            let mut sub_name = String::new();
+            {
+                let mut st = state.borrow_mut();
+                st.subscription_checks.remove(&id);
+                match result {
+                    Ok(expansion) => {
+                        if let Some(outcome) =
+                            st.subscriptions.apply_expansion(id, &expansion, now)
+                        {
+                            sub_name = outcome.title.clone();
+                            if !outcome.baseline {
+                                new_entries = outcome.new_entries;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(sub) = st.subscriptions.get_mut(id) {
+                            sub.last_checked = Some(now);
+                            sub.last_error = Some(err);
+                        }
+                    }
+                }
+                st.subscriptions.save();
+            }
+            if !new_entries.is_empty() {
+                enqueue_subscription_entries(ui, state, id, &new_entries, &sub_name);
+            }
+            refresh_subscriptions(ui, state);
+        }
     }
 }
 
@@ -3282,6 +3665,7 @@ fn handle_event(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>, event: Event) {
 struct UiBuilder {
     nav_download: Option<gtk::Button>,
     nav_history: Option<gtk::Button>,
+    nav_subscriptions: Option<gtk::Button>,
     nav_cookies: Option<gtk::Button>,
     url_view: Option<gtk::TextView>,
     dest_entry: Option<gtk::Entry>,
@@ -3300,8 +3684,23 @@ struct UiBuilder {
     concurrent_spin: Option<gtk::SpinButton>,
     existing_dd: Option<gtk::DropDown>,
     notifications_check: Option<gtk::CheckButton>,
+    filename_entry: Option<gtk::Entry>,
+    split_chapters_check: Option<gtk::CheckButton>,
+    trim_start_entry: Option<gtk::Entry>,
+    trim_end_entry: Option<gtk::Entry>,
+    rate_spin: Option<gtk::SpinButton>,
+    schedule_check: Option<gtk::CheckButton>,
+    schedule_date_entry: Option<gtk::Entry>,
+    schedule_time_entry: Option<gtk::Entry>,
+    paste_btn: Option<gtk::Button>,
     ytdlp_status_label: Option<gtk::Label>,
     update_ytdlp_btn: Option<gtk::Button>,
+    subs_url_entry: Option<gtk::Entry>,
+    subs_name_entry: Option<gtk::Entry>,
+    subs_interval_spin: Option<gtk::SpinButton>,
+    subs_add_btn: Option<gtk::Button>,
+    subs_list: Option<gtk::ListBox>,
+    subs_empty: Option<gtk::Label>,
     extra_entry: Option<gtk::Entry>,
     format_btn: Option<gtk::Button>,
     download_btn: Option<gtk::Button>,
@@ -3849,8 +4248,9 @@ fn build_sidebar(ui_builder: &mut UiBuilder) -> gtk::Box {
 
     let nav_download = gtk::Button::with_label("Descargar");
     let nav_history = gtk::Button::with_label("Historial");
+    let nav_subscriptions = gtk::Button::with_label("Suscripciones");
     let nav_cookies = gtk::Button::with_label("Galletas");
-    for button in [&nav_download, &nav_history, &nav_cookies] {
+    for button in [&nav_download, &nav_history, &nav_subscriptions, &nav_cookies] {
         button.set_halign(gtk::Align::Fill);
         button.add_css_class("nav-button");
         nav.append(button);
@@ -3885,6 +4285,7 @@ fn build_sidebar(ui_builder: &mut UiBuilder) -> gtk::Box {
 
     ui_builder.nav_download = Some(nav_download);
     ui_builder.nav_history = Some(nav_history);
+    ui_builder.nav_subscriptions = Some(nav_subscriptions);
     ui_builder.nav_cookies = Some(nav_cookies);
     ui_builder.req_ytdlp_label = Some(req_ytdlp_label);
     ui_builder.req_tools_label = Some(req_tools_label);
@@ -4005,13 +4406,46 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     let format_btn = gtk::Button::with_label("Ver formatos");
     style_secondary(&format_btn);
     format_btn.set_size_request(-1, 46);
+    let paste_btn = gtk::Button::with_label("Pegar enlaces");
+    style_secondary(&paste_btn);
+    paste_btn.set_size_request(-1, 46);
+    paste_btn.set_tooltip_text(Some(
+        "Añade los enlaces http(s) que haya en el portapapeles",
+    ));
     let clear_btn = gtk::Button::with_label("Limpiar enlaces");
     style_secondary(&clear_btn);
     clear_btn.set_size_request(-1, 46);
     format_row.append(&preset_dd);
     format_row.append(&format_btn);
+    format_row.append(&paste_btn);
     format_row.append(&clear_btn);
     card.append(&format_row);
+
+    let schedule_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let schedule_check = gtk::CheckButton::with_label("Programar descarga");
+    schedule_check.set_tooltip_text(Some(
+        "La descarga quedará en espera hasta la fecha y hora indicadas.",
+    ));
+    let schedule_date_label = field_label("Fecha (AAAA-MM-DD):");
+    let schedule_date_entry = gtk::Entry::builder()
+        .placeholder_text("2030-01-31")
+        .width_chars(12)
+        .build();
+    schedule_date_entry.add_css_class("entry-field");
+    let schedule_time_label = field_label("Hora (HH:MM):");
+    let schedule_time_entry = gtk::Entry::builder()
+        .placeholder_text("20:00")
+        .width_chars(6)
+        .build();
+    schedule_time_entry.add_css_class("entry-field");
+    schedule_date_entry.set_sensitive(false);
+    schedule_time_entry.set_sensitive(false);
+    schedule_row.append(&schedule_check);
+    schedule_row.append(&schedule_date_label);
+    schedule_row.append(&schedule_date_entry);
+    schedule_row.append(&schedule_time_label);
+    schedule_row.append(&schedule_time_entry);
+    card.append(&schedule_row);
 
     let options_note = muted_label(
         "Las opciones avanzadas (subtítulos, metadatos, aria2c, descargas simultáneas, etc.) se ajustan en Configuración, con la tuerquita de la barra superior.",
@@ -4043,8 +4477,12 @@ fn build_add_download_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.choose_dest_btn = Some(choose_btn);
     ui_builder.preset_dd = Some(preset_dd);
     ui_builder.format_btn = Some(format_btn);
+    ui_builder.paste_btn = Some(paste_btn);
     ui_builder.download_btn = Some(download_btn);
     ui_builder.clear_btn = Some(clear_btn);
+    ui_builder.schedule_check = Some(schedule_check);
+    ui_builder.schedule_date_entry = Some(schedule_date_entry);
+    ui_builder.schedule_time_entry = Some(schedule_time_entry);
     ui_builder.add_cancel_btn = Some(cancel_btn);
     ui_builder.add_window = Some(window.clone());
 
@@ -4181,6 +4619,67 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     card.append(&opt_grid);
     page.append(&card);
 
+    let naming_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    naming_card.add_css_class("card");
+    naming_card.set_margin_top(12);
+    naming_card.append(&section_title("Nombre, recorte y velocidad"));
+    let naming_grid = gtk::Grid::new();
+    naming_grid.set_column_spacing(12);
+    naming_grid.set_row_spacing(10);
+    naming_grid.set_margin_top(6);
+
+    let filename_label = field_label("Plantilla de nombre de archivo:");
+    let filename_entry = gtk::Entry::builder()
+        .placeholder_text(DEFAULT_OUTPUT_TEMPLATE)
+        .hexpand(true)
+        .build();
+    filename_entry.add_css_class("entry-field");
+    filename_entry.set_tooltip_text(Some(
+        "Plantilla de yt-dlp. Variables habituales: %(title)s, %(id)s, %(uploader)s, %(ext)s. Al separar por capítulos se usan %(section_number)02d y %(section_title)s.",
+    ));
+
+    let rate_label = field_label("Límite de velocidad (KiB/s, 0 = sin límite):");
+    let rate_spin = gtk::SpinButton::with_range(0.0, 1_048_576.0, 128.0);
+    rate_spin.set_value(0.0);
+    rate_spin.set_tooltip_text(Some(
+        "Se pasa a yt-dlp como --limit-rate N K. Un valor de 0 desactiva el límite.",
+    ));
+
+    let trim_start_label = field_label("Recortar desde (HH:MM:SS o segundos):");
+    let trim_start_entry = gtk::Entry::builder()
+        .placeholder_text("ej. 00:01:30")
+        .hexpand(true)
+        .build();
+    trim_start_entry.add_css_class("entry-field");
+    let trim_end_label = field_label("Recortar hasta (opcional):");
+    let trim_end_entry = gtk::Entry::builder()
+        .placeholder_text("ej. 00:05:00")
+        .hexpand(true)
+        .build();
+    trim_end_entry.add_css_class("entry-field");
+
+    let split_chapters_check =
+        gtk::CheckButton::with_label("Separar en archivos distintos por capítulos");
+    split_chapters_check.set_tooltip_text(Some(
+        "Usa --split-chapters de yt-dlp y un nombre de archivo con el número y título de cada capítulo.",
+    ));
+    let trim_note = muted_label(
+        "El recorte usa --download-sections con cortes en fotogramas clave. Si el video no tiene capítulos, la opción de separar no cambia nada.",
+    );
+
+    naming_grid.attach(&filename_label, 0, 0, 1, 1);
+    naming_grid.attach(&filename_entry, 1, 0, 2, 1);
+    naming_grid.attach(&rate_label, 0, 1, 1, 1);
+    naming_grid.attach(&rate_spin, 1, 1, 1, 1);
+    naming_grid.attach(&trim_start_label, 0, 2, 1, 1);
+    naming_grid.attach(&trim_start_entry, 1, 2, 2, 1);
+    naming_grid.attach(&trim_end_label, 0, 3, 1, 1);
+    naming_grid.attach(&trim_end_entry, 1, 3, 2, 1);
+    naming_grid.attach(&split_chapters_check, 0, 4, 3, 1);
+    naming_grid.attach(&trim_note, 0, 5, 3, 1);
+    naming_card.append(&naming_grid);
+    page.append(&naming_card);
+
     let maintenance = gtk::Box::new(gtk::Orientation::Vertical, 8);
     maintenance.add_css_class("card");
     maintenance.set_margin_top(12);
@@ -4227,6 +4726,11 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.concurrent_spin = Some(concurrent_spin);
     ui_builder.existing_dd = Some(existing_dd);
     ui_builder.notifications_check = Some(notifications_check);
+    ui_builder.filename_entry = Some(filename_entry);
+    ui_builder.rate_spin = Some(rate_spin);
+    ui_builder.trim_start_entry = Some(trim_start_entry);
+    ui_builder.trim_end_entry = Some(trim_end_entry);
+    ui_builder.split_chapters_check = Some(split_chapters_check);
     ui_builder.ytdlp_status_label = Some(ytdlp_status_label);
     ui_builder.update_ytdlp_btn = Some(update_ytdlp_btn);
     ui_builder.extra_entry = Some(extra_entry);
@@ -4234,6 +4738,309 @@ fn build_settings_window(ui_builder: &mut UiBuilder) -> gtk::Window {
     ui_builder.settings_window = Some(window.clone());
 
     window
+}
+
+fn subscription_status_text(sub: &subscriptions::Subscription) -> String {
+    if let Some(err) = sub.last_error.as_deref().filter(|err| !err.trim().is_empty()) {
+        format!("Error: {}", summarize_error(err))
+    } else if let Some(last) = sub.last_checked {
+        format!("Última comprobación: {}", schedule::format_local_datetime(last))
+    } else {
+        "Pendiente de primera comprobación".to_string()
+    }
+}
+
+fn refresh_subscriptions(ui: &Rc<Ui>, state: &Rc<RefCell<AppState>>) {
+    while let Some(child) = ui.subs_list.first_child() {
+        ui.subs_list.remove(&child);
+    }
+    let items = state.borrow().subscriptions.items.clone();
+    ui.subs_empty.set_visible(items.is_empty());
+    for sub in items {
+        let row = gtk::ListBoxRow::new();
+        row.set_activatable(false);
+        row.set_margin_bottom(8);
+
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        card.add_css_class("card");
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let name_text = if sub.name.trim().is_empty() {
+            sub.url.clone()
+        } else {
+            sub.name.clone()
+        };
+        let name_label = gtk::Label::new(None);
+        name_label.set_markup(&format!("<b>{}</b>", escape_markup(&name_text)));
+        name_label.set_xalign(0.0);
+        name_label.set_hexpand(true);
+        name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let status_label = gtk::Label::new(Some(&subscription_status_text(&sub)));
+        status_label.add_css_class("detail-label");
+        status_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status_label.set_max_width_chars(48);
+        top.append(&name_label);
+        top.append(&status_label);
+        card.append(&top);
+
+        let url_label = gtk::Label::new(Some(&sub.url));
+        url_label.set_xalign(0.0);
+        url_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        url_label.add_css_class("muted");
+        card.append(&url_label);
+
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let enabled_check = gtk::CheckButton::with_label("Activa");
+        enabled_check.set_active(sub.enabled);
+        let interval_label = muted_label(&format!("Cada {} h", (sub.interval_minutes / 60).max(1)));
+        interval_label.set_hexpand(true);
+        interval_label.set_xalign(0.0);
+        let check_btn = gtk::Button::with_label("Comprobar ahora");
+        style_secondary(&check_btn);
+        let delete_btn = gtk::Button::with_label("Eliminar");
+        style_secondary(&delete_btn);
+        controls.append(&enabled_check);
+        controls.append(&interval_label);
+        controls.append(&check_btn);
+        controls.append(&delete_btn);
+        card.append(&controls);
+        row.set_child(Some(&card));
+        ui.subs_list.append(&row);
+
+        {
+            let state_c = state.clone();
+            let id = sub.id;
+            enabled_check.connect_toggled(move |check| {
+                let mut st = state_c.borrow_mut();
+                if let Some(item) = st.subscriptions.get_mut(id) {
+                    item.enabled = check.is_active();
+                }
+                st.subscriptions.save();
+            });
+        }
+        {
+            let state_c = state.clone();
+            let id = sub.id;
+            check_btn.connect_clicked(move |_| {
+                spawn_subscription_check(&state_c, id);
+            });
+        }
+        {
+            let ui_c = ui.clone();
+            let state_c = state.clone();
+            let id = sub.id;
+            delete_btn.connect_clicked(move |_| {
+                {
+                    let mut st = state_c.borrow_mut();
+                    st.subscription_checks.remove(&id);
+                    st.subscriptions.remove(id);
+                    st.subscriptions.save();
+                }
+                refresh_subscriptions(&ui_c, &state_c);
+            });
+        }
+    }
+}
+
+fn spawn_subscription_check(state: &Rc<RefCell<AppState>>, id: u64) {
+    let (url, settings, sender) = {
+        let mut st = state.borrow_mut();
+        let url = match st.subscriptions.get(id) {
+            Some(sub) => sub.url.trim().to_string(),
+            None => return,
+        };
+        if url.is_empty() {
+            return;
+        }
+        if !st.subscription_checks.insert(id) {
+            return;
+        }
+        (url, st.settings.clone(), st.sender.clone())
+    };
+    let (cookies_file, cookies_browser) = match prepare_cookies_for_settings(&settings) {
+        Ok(values) => values,
+        Err(err) => {
+            let _ = sender.send(Event::SubscriptionChecked {
+                id,
+                result: Err(err),
+            });
+            return;
+        }
+    };
+    let extra_args = split_extra_args(&settings.extra_args);
+    let has_node = ytdlp::node_supported();
+    std::thread::spawn(move || {
+        let result = ytdlp::extract_playlist(
+            &url,
+            cookies_file.as_deref(),
+            cookies_browser.as_deref(),
+            &extra_args,
+            has_node,
+        );
+        let _ = sender.send(Event::SubscriptionChecked { id, result });
+    });
+}
+
+fn check_due_subscriptions(state: &Rc<RefCell<AppState>>) {
+    let now = schedule::local_now();
+    let ids = {
+        let st = state.borrow();
+        st.subscriptions.due_ids(now)
+    };
+    for id in ids {
+        spawn_subscription_check(state, id);
+    }
+}
+
+fn enqueue_subscription_entries(
+    ui: &Rc<Ui>,
+    state: &Rc<RefCell<AppState>>,
+    id: u64,
+    entries: &[ytdlp::PlaylistEntry],
+    name: &str,
+) {
+    let settings = state.borrow().settings.clone();
+    let fail = |message: String| {
+        let mut st = state.borrow_mut();
+        if let Some(sub) = st.subscriptions.get_mut(id) {
+            sub.last_error = Some(message);
+        }
+        st.subscriptions.save();
+    };
+    if settings.destination.trim().is_empty() {
+        fail("Falta la carpeta de destino para descargar videos nuevos.".to_string());
+        return;
+    }
+    let folder_name = if name.trim().is_empty() {
+        format!("Suscripción {id}")
+    } else {
+        ytdlp::sanitize_folder_name(name)
+    };
+    let folder = PathBuf::from(&settings.destination).join(&folder_name);
+    if let Err(err) = std::fs::create_dir_all(&folder) {
+        fail(format!("No se pudo crear la carpeta de la suscripción: {err}"));
+        return;
+    }
+    let (cookies_file, cookies_browser) = match prepare_cookies_for_settings(&settings) {
+        Ok(values) => values,
+        Err(err) => {
+            fail(err);
+            return;
+        }
+    };
+    let preset = Preset::from_index(settings.preset_index);
+    let extra_args = split_extra_args(&settings.extra_args);
+    let has_node = ytdlp::node_supported();
+    let template = build_request_template(
+        &settings,
+        folder.clone(),
+        preset,
+        cookies_file,
+        cookies_browser,
+        extra_args,
+        has_node,
+        false,
+        None,
+    );
+    let group_title = folder_name;
+    let group_id = {
+        let mut st = state.borrow_mut();
+        st.next_group_id += 1;
+        st.next_group_id
+    };
+    let destination = folder.to_string_lossy().to_string();
+    for entry in entries {
+        let mut job = new_pending_job(
+            state,
+            entry.url.clone(),
+            &template,
+            preset,
+            destination.clone(),
+        );
+        job.group_id = group_id;
+        job.group_title = group_title.clone();
+        register_job(ui, state, job, false, entry.title.clone(), entry.channel.clone());
+    }
+    pump_queue(ui, state);
+}
+
+fn build_subscriptions_page(ui_builder: &mut UiBuilder) -> gtk::Box {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.set_margin_top(28);
+    page.set_margin_bottom(28);
+    page.set_margin_start(28);
+    page.set_margin_end(28);
+
+    let title = page_title("Suscripciones");
+    title.set_margin_bottom(8);
+    page.append(&title);
+    let intro = muted_label(
+        "Añade canales o listas de reproducción para comprobarlos periódicamente. La primera comprobación registra los videos existentes sin descargarlos; a partir de ahí se pondrán en cola solo los nuevos, con la configuración actual.",
+    );
+    intro.set_margin_bottom(14);
+    page.append(&intro);
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    card.add_css_class("card");
+    card.append(&section_title("Añadir suscripción"));
+
+    let url_label = field_label("Enlace del canal, lista o video:");
+    card.append(&url_label);
+    let subs_url_entry = gtk::Entry::builder()
+        .placeholder_text("https://www.youtube.com/@canal o https://…/playlist?list=…")
+        .hexpand(true)
+        .build();
+    subs_url_entry.add_css_class("entry-field");
+    card.append(&subs_url_entry);
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let name_entry = gtk::Entry::builder()
+        .placeholder_text("Nombre (opcional)")
+        .hexpand(true)
+        .build();
+    name_entry.add_css_class("entry-field");
+    let interval_label = field_label("Cada (horas):");
+    let interval_spin = gtk::SpinButton::with_range(1.0, 168.0, 1.0);
+    interval_spin.set_value(6.0);
+    let add_btn = gtk::Button::with_label("Añadir suscripción");
+    add_btn.add_css_class("primary");
+    row.append(&name_entry);
+    row.append(&interval_label);
+    row.append(&interval_spin);
+    row.append(&add_btn);
+    card.append(&row);
+    let note = muted_label(
+        "Las comprobaciones usan yt-dlp con las cookies y opciones actuales. Si hay videos nuevos se añaden a la cola en una carpeta con el nombre de la suscripción.",
+    );
+    card.append(&note);
+    page.append(&card);
+
+    let list_title = section_title("Tus suscripciones");
+    list_title.set_margin_top(18);
+    list_title.set_margin_bottom(8);
+    page.append(&list_title);
+
+    let subs_list = gtk::ListBox::new();
+    subs_list.set_selection_mode(gtk::SelectionMode::None);
+    subs_list.set_hexpand(true);
+    page.append(&subs_list);
+
+    let subs_empty = gtk::Label::new(Some(
+        "No hay suscripciones todavía. Añade un canal o una lista para vigilar videos nuevos.",
+    ));
+    subs_empty.set_xalign(0.0);
+    subs_empty.add_css_class("muted");
+    subs_empty.set_margin_start(4);
+    subs_empty.set_margin_top(6);
+    page.append(&subs_empty);
+
+    ui_builder.subs_url_entry = Some(subs_url_entry);
+    ui_builder.subs_name_entry = Some(name_entry);
+    ui_builder.subs_interval_spin = Some(interval_spin);
+    ui_builder.subs_add_btn = Some(add_btn);
+    ui_builder.subs_list = Some(subs_list);
+    ui_builder.subs_empty = Some(subs_empty);
+    page
 }
 
 fn build_history_page(ui_builder: &mut UiBuilder) -> gtk::Box {
@@ -4422,16 +5229,19 @@ fn build_ui(app: &gtk::Application) {
     let sidebar = build_sidebar(&mut builder);
     let download_page = build_download_page(&mut builder);
     let history_page = build_history_page(&mut builder);
+    let subscriptions_page = build_subscriptions_page(&mut builder);
     let cookies_page = build_cookies_page(&mut builder);
     build_add_download_window(&mut builder);
     build_settings_window(&mut builder);
 
     let download_scroll = wrap_scrolled(&download_page);
+    let subscriptions_scroll = wrap_scrolled(&subscriptions_page);
     let cookies_scroll = wrap_scrolled(&cookies_page);
 
     let stack = gtk::Stack::new();
     stack.add_named(&download_scroll, Some("download"));
     stack.add_named(&history_page, Some("history"));
+    stack.add_named(&subscriptions_scroll, Some("subscriptions"));
     stack.add_named(&cookies_scroll, Some("cookies"));
     stack.set_hexpand(true);
     stack.set_vexpand(true);
@@ -4465,6 +5275,7 @@ fn build_ui(app: &gtk::Application) {
         stack,
         nav_download: builder.nav_download.take().unwrap(),
         nav_history: builder.nav_history.take().unwrap(),
+        nav_subscriptions: builder.nav_subscriptions.take().unwrap(),
         nav_cookies: builder.nav_cookies.take().unwrap(),
         url_view: builder.url_view.take().unwrap(),
         dest_entry: builder.dest_entry.take().unwrap(),
@@ -4483,8 +5294,23 @@ fn build_ui(app: &gtk::Application) {
         concurrent_spin: builder.concurrent_spin.take().unwrap(),
         existing_dd: builder.existing_dd.take().unwrap(),
         notifications_check: builder.notifications_check.take().unwrap(),
+        filename_entry: builder.filename_entry.take().unwrap(),
+        split_chapters_check: builder.split_chapters_check.take().unwrap(),
+        trim_start_entry: builder.trim_start_entry.take().unwrap(),
+        trim_end_entry: builder.trim_end_entry.take().unwrap(),
+        rate_spin: builder.rate_spin.take().unwrap(),
+        schedule_check: builder.schedule_check.take().unwrap(),
+        schedule_date_entry: builder.schedule_date_entry.take().unwrap(),
+        schedule_time_entry: builder.schedule_time_entry.take().unwrap(),
+        paste_btn: builder.paste_btn.take().unwrap(),
         ytdlp_status_label: builder.ytdlp_status_label.take().unwrap(),
         update_ytdlp_btn: builder.update_ytdlp_btn.take().unwrap(),
+        subs_url_entry: builder.subs_url_entry.take().unwrap(),
+        subs_name_entry: builder.subs_name_entry.take().unwrap(),
+        subs_interval_spin: builder.subs_interval_spin.take().unwrap(),
+        subs_add_btn: builder.subs_add_btn.take().unwrap(),
+        subs_list: builder.subs_list.take().unwrap(),
+        subs_empty: builder.subs_empty.take().unwrap(),
         cookies_entry: builder.cookies_entry.take().unwrap(),
         browser_dd: builder.browser_dd.take().unwrap(),
         profile_entry: builder.profile_entry.take().unwrap(),
@@ -4570,6 +5396,19 @@ fn build_ui(app: &gtk::Application) {
     ui.existing_dd
         .set_selected(settings.existing_file_policy.index());
     ui.notifications_check.set_active(settings.notifications);
+    ui.filename_entry.set_text(if settings.filename_template.trim().is_empty() {
+        DEFAULT_OUTPUT_TEMPLATE
+    } else {
+        &settings.filename_template
+    });
+    ui.split_chapters_check.set_active(settings.split_chapters);
+    ui.trim_start_entry.set_text(&settings.trim_start);
+    ui.trim_end_entry.set_text(&settings.trim_end);
+    ui.rate_spin.set_value(settings.rate_limit_kib as f64);
+    let (schedule_date, schedule_time) =
+        schedule::split_local_datetime(schedule::local_now().saturating_add(300));
+    ui.schedule_date_entry.set_text(&schedule_date);
+    ui.schedule_time_entry.set_text(&schedule_time);
     ui.cookies_entry.set_text(&settings.cookies_file);
     ui.browser_dd
         .set_selected(settings.browser_index.min(BROWSER_LABELS.len() as u32 - 1));
@@ -4593,6 +5432,8 @@ fn build_ui(app: &gtk::Application) {
         pending_expansions: 0,
         history,
         settings,
+        subscriptions: SubscriptionsStore::load(),
+        subscription_checks: HashSet::new(),
         sender,
     }));
 
@@ -4607,15 +5448,23 @@ fn build_ui(app: &gtk::Application) {
             &ui.playlist_check,
             &ui.aria2_check,
             &ui.notifications_check,
+            &ui.split_chapters_check,
         ];
         for check in checks {
             wire_live_toggle(check, &ui, &state);
         }
-        let entries = [&ui.sublangs_entry, &ui.format_entry, &ui.extra_entry];
+        let entries = [
+            &ui.sublangs_entry,
+            &ui.format_entry,
+            &ui.extra_entry,
+            &ui.filename_entry,
+            &ui.trim_start_entry,
+            &ui.trim_end_entry,
+        ];
         for entry in entries {
             wire_live_entry(entry, &ui, &state);
         }
-        let spins = [&ui.conn_spin, &ui.concurrent_spin];
+        let spins = [&ui.conn_spin, &ui.concurrent_spin, &ui.rate_spin];
         for spin in spins {
             wire_live_spin(spin, &ui, &state);
         }
@@ -4639,8 +5488,49 @@ fn build_ui(app: &gtk::Application) {
             ui_c.show_page("history");
         });
         let ui_c = ui.clone();
+        let state_c = state.clone();
+        ui.nav_subscriptions.connect_clicked(move |_| {
+            refresh_subscriptions(&ui_c, &state_c);
+            ui_c.show_page("subscriptions");
+        });
+        let ui_c = ui.clone();
         ui.nav_cookies.connect_clicked(move |_| {
             ui_c.show_page("cookies");
+        });
+        let ui_c = ui.clone();
+        let state_c = state.clone();
+        ui.subs_add_btn.connect_clicked(move |_| {
+            let url = ui_c.subs_url_entry.text().trim().to_string();
+            if url.is_empty() {
+                show_error(
+                    &ui_c.window,
+                    "Falta el enlace",
+                    "Escribe el enlace del canal o de la lista que quieres vigilar.",
+                );
+                return;
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                show_error(
+                    &ui_c.window,
+                    "Enlace no válido",
+                    "El enlace debe empezar por http:// o https://.",
+                );
+                return;
+            }
+            let name = ui_c.subs_name_entry.text().trim().to_string();
+            let hours = ui_c.subs_interval_spin.value_as_int().max(1) as u64;
+            let new_id = {
+                let mut st = state_c.borrow_mut();
+                let id = st
+                    .subscriptions
+                    .add(&url, &name, hours.saturating_mul(60));
+                st.subscriptions.save();
+                id
+            };
+            ui_c.subs_url_entry.set_text("");
+            ui_c.subs_name_entry.set_text("");
+            refresh_subscriptions(&ui_c, &state_c);
+            spawn_subscription_check(&state_c, new_id);
         });
         let ui_c = ui.clone();
         builder.hist_empty_btn.take().unwrap().connect_clicked(move |_| {
@@ -4697,6 +5587,28 @@ fn build_ui(app: &gtk::Application) {
         let url_view = ui.url_view.clone();
         builder.clear_btn.take().unwrap().connect_clicked(move |_| {
             url_view.buffer().set_text("");
+        });
+    }
+
+    // Paste URLs from clipboard and accept dragged links.
+    {
+        let ui_c = ui.clone();
+        ui.paste_btn.connect_clicked(move |_| {
+            paste_urls_from_clipboard(&ui_c);
+        });
+        attach_url_drop_target(&ui.add_window, &ui, false);
+        attach_url_drop_target(&ui.window, &ui, true);
+    }
+
+    // Schedule controls.
+    {
+        let date_entry = ui.schedule_date_entry.clone();
+        let time_entry = ui.schedule_time_entry.clone();
+        let check = ui.schedule_check.clone();
+        check.connect_toggled(move |button| {
+            let active = button.is_active();
+            date_entry.set_sensitive(active);
+            time_entry.set_sensitive(active);
         });
     }
 
@@ -4884,6 +5796,26 @@ fn build_ui(app: &gtk::Application) {
                 );
                 return;
             }
+            if let Err(err) =
+                ytdlp::build_download_section(&settings.trim_start, &settings.trim_end)
+            {
+                show_error(&ui_c.add_window, "Recorte no válido", &err);
+                return;
+            }
+            let scheduled_at = if ui_c.schedule_check.is_active() {
+                match schedule::parse_local_datetime(
+                    &ui_c.schedule_date_entry.text(),
+                    &ui_c.schedule_time_entry.text(),
+                ) {
+                    Ok(timestamp) => Some(timestamp),
+                    Err(err) => {
+                        show_error(&ui_c.add_window, "Programación no válida", &err);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             settings.save();
             {
                 let mut st = state_c.borrow_mut();
@@ -4891,56 +5823,31 @@ fn build_ui(app: &gtk::Application) {
             }
 
             let preset = Preset::from_index(settings.preset_index);
-            let cookies_file = match cookies_file_value(&settings) {
-                Some(path) => match prepare_cookies_file(&path) {
-                    Ok(prepared) => Some(prepared),
-                    Err(err) => {
-                        show_error(
-                            &ui_c.add_window,
-                            "No se pudo usar el archivo de cookies",
-                            &err,
-                        );
-                        return;
-                    }
-                },
-                None => None,
-            };
-            let cookies_browser = if cookies_file.is_some() {
-                None
-            } else {
-                cookies_browser_value(&settings)
+            let (cookies_file, cookies_browser) = match prepare_cookies_for_settings(&settings) {
+                Ok(values) => values,
+                Err(err) => {
+                    show_error(
+                        &ui_c.add_window,
+                        "No se pudo usar el archivo de cookies",
+                        &err,
+                    );
+                    return;
+                }
             };
             let extra_args = split_extra_args(&settings.extra_args);
             let has_node = ytdlp::node_supported();
 
-            let template = DownloadRequest {
-                urls: Vec::new(),
-                destination: dest_path.clone(),
+            let template = build_request_template(
+                &settings,
+                dest_path.clone(),
                 preset,
-                cookies_file: cookies_file.clone(),
-                cookies_browser: cookies_browser.clone(),
-                use_aria2c: settings.use_aria2c,
-                aria2c_connections: settings.aria2c_connections,
-                sponsorblock: settings.sponsorblock,
-                subtitles: settings.subtitles,
-                thumbnail: settings.thumbnail,
-                embed_metadata: settings.embed_metadata,
-                localized_metadata: settings.localized_metadata,
-                existing_file_policy: settings.existing_file_policy,
-                playlist: settings.playlist,
-                sub_langs: settings.sub_langs.clone(),
-                format_override: if settings.format_override.is_empty() {
-                    None
-                } else {
-                    Some(settings.format_override.clone())
-                },
-                extra_args: extra_args.clone(),
-                title_file: PathBuf::new(),
-                path_file: PathBuf::new(),
-                meta_file: PathBuf::new(),
-                thumb_file: PathBuf::new(),
+                cookies_file.clone(),
+                cookies_browser.clone(),
+                extra_args.clone(),
                 has_node,
-            };
+                settings.playlist,
+                scheduled_at,
+            );
 
             let mut expand_urls = Vec::new();
             let mut direct_urls = Vec::new();
@@ -5007,6 +5914,7 @@ fn build_ui(app: &gtk::Application) {
                         cookies_browser: cookies_browser_c,
                         extra_args: extra_c,
                         has_node,
+                        scheduled_at,
                     });
                 });
             }
@@ -5025,6 +5933,16 @@ fn build_ui(app: &gtk::Application) {
                     Err(mpsc::TryRecvError::Disconnected) => break,
                 }
             }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    // Start scheduled downloads as soon as their time arrives.
+    {
+        let ui_t = ui.clone();
+        let state_t = state.clone();
+        gtk::glib::timeout_add_local(Duration::from_secs(5), move || {
+            pump_queue(&ui_t, &state_t);
             gtk::glib::ControlFlow::Continue
         });
     }
@@ -5089,6 +6007,17 @@ fn build_ui(app: &gtk::Application) {
             }
         }
         pump_queue(&ui, &state);
+    }
+
+    // Subscription checks.
+    refresh_subscriptions(&ui, &state);
+    check_due_subscriptions(&state);
+    {
+        let state_t = state.clone();
+        gtk::glib::timeout_add_local(Duration::from_secs(30), move || {
+            check_due_subscriptions(&state_t);
+            gtk::glib::ControlFlow::Continue
+        });
     }
 
     // Save the queue and stop child processes when the window closes.

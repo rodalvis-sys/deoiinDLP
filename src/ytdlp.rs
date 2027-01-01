@@ -118,6 +118,9 @@ pub enum Preset {
     M4a,
     Opus,
     Flac,
+    Video1440,
+    Video2160,
+    BestMkv,
 }
 
 impl Preset {
@@ -132,6 +135,9 @@ impl Preset {
         "Audio M4A (mejor)",
         "Audio Opus (mejor)",
         "Audio FLAC",
+        "Video 1440p",
+        "Video 2160p",
+        "Mejor video (MKV)",
     ];
 
     pub fn from_index(index: u32) -> Self {
@@ -145,6 +151,9 @@ impl Preset {
             7 => Self::M4a,
             8 => Self::Opus,
             9 => Self::Flac,
+            10 => Self::Video1440,
+            11 => Self::Video2160,
+            12 => Self::BestMkv,
             _ => Self::BestMp4,
         }
     }
@@ -162,9 +171,14 @@ impl Preset {
 
     pub fn expected_extensions(self) -> &'static [&'static str] {
         match self {
-            Self::BestMp4 | Self::Video1080 | Self::Video720 | Self::Video480 | Self::Video360 => {
-                &["mp4", "mkv", "webm"]
-            }
+            Self::BestMp4
+            | Self::Video1080
+            | Self::Video720
+            | Self::Video480
+            | Self::Video360
+            | Self::Video1440
+            | Self::Video2160 => &["mp4", "mkv", "webm"],
+            Self::BestMkv => &["mkv"],
             Self::Mp3_192 | Self::Mp3_320 => &["mp3"],
             Self::M4a => &["m4a"],
             Self::Opus => &["opus", "ogg"],
@@ -221,6 +235,24 @@ impl Preset {
             Self::M4a => &["-x", "--audio-format", "m4a", "--audio-quality", "0"],
             Self::Opus => &["-x", "--audio-format", "opus", "--audio-quality", "0"],
             Self::Flac => &["-x", "--audio-format", "flac", "--audio-quality", "0"],
+            Self::Video1440 => &[
+                "-f",
+                "bestvideo*[height<=1440]+bestaudio/best[height<=1440]/best",
+                "--merge-output-format",
+                "mp4",
+            ],
+            Self::Video2160 => &[
+                "-f",
+                "bestvideo*[height<=2160]+bestaudio/best[height<=2160]/best",
+                "--merge-output-format",
+                "mp4",
+            ],
+            Self::BestMkv => &[
+                "-f",
+                "bestvideo*+bestaudio/best",
+                "--merge-output-format",
+                "mkv",
+            ],
         };
         list.iter().map(|s| (*s).to_string()).collect()
     }
@@ -787,6 +819,142 @@ fn default_localized_metadata() -> bool {
     true
 }
 
+pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s [%(id)s].%(ext)s";
+pub const CHAPTER_OUTPUT_TEMPLATE: &str =
+    "%(title)s [%(id)s] - %(section_number)02d - %(section_title)s.%(ext)s";
+
+fn default_output_template() -> String {
+    DEFAULT_OUTPUT_TEMPLATE.to_string()
+}
+
+pub fn parse_timestamp_seconds(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut seconds = 0.0f64;
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            return None;
+        }
+        if !part.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        let number: f64 = part.parse().ok()?;
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        if index + 1 < parts.len() && number.fract() != 0.0 {
+            return None;
+        }
+        if index > 0 && parts.len() == 3 && number >= 60.0 {
+            return None;
+        }
+        if index > 0 && number >= 60.0 && parts.len() == 2 {
+            return None;
+        }
+        let multiplier = match parts.len() - 1 - index {
+            0 => 1.0,
+            1 => 60.0,
+            2 => 3600.0,
+            _ => return None,
+        };
+        seconds += number * multiplier;
+    }
+    Some(seconds)
+}
+
+pub fn build_download_section(start: &str, end: &str) -> Result<Option<String>, String> {
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() && end.is_empty() {
+        return Ok(None);
+    }
+    let start_seconds = if start.is_empty() {
+        0.0
+    } else {
+        parse_timestamp_seconds(start)
+            .ok_or_else(|| "El inicio del recorte no es un tiempo válido.".to_string())?
+    };
+    let end_seconds = if end.is_empty() {
+        None
+    } else {
+        Some(
+            parse_timestamp_seconds(end)
+                .ok_or_else(|| "El fin del recorte no es un tiempo válido.".to_string())?,
+        )
+    };
+    if let Some(end_seconds) = end_seconds {
+        if end_seconds <= start_seconds {
+            return Err("El fin del recorte debe ser posterior al inicio.".to_string());
+        }
+    }
+    let start_token = if start.is_empty() {
+        "0".to_string()
+    } else {
+        start.to_string()
+    };
+    let end_token = if end.is_empty() {
+        "inf".to_string()
+    } else {
+        end.to_string()
+    };
+    Ok(Some(format!("*{start_token}-{end_token}")))
+}
+
+pub fn normalize_output_template(template: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        DEFAULT_OUTPUT_TEMPLATE.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn extract_urls_from_text(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for line in text.lines() {
+        for token in line.split_whitespace() {
+            let start = token
+                .find("https://")
+                .or_else(|| token.find("http://"));
+            let Some(start) = start else {
+                continue;
+            };
+            let candidate = token[start..]
+                .trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')'))
+                .trim_end_matches(|c: char| {
+                    matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']')
+                })
+                .to_string();
+            if candidate.starts_with("http://") || candidate.starts_with("https://") {
+                if !urls.contains(&candidate) {
+                    urls.push(candidate);
+                }
+            }
+        }
+    }
+    urls
+}
+
+pub fn merge_url_text(existing: &str, incoming: &str) -> String {
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    for url in extract_urls_from_text(incoming) {
+        if !lines.contains(&url) {
+            lines.push(url);
+        }
+    }
+    lines.join("\n")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub urls: Vec<String>,
@@ -813,6 +981,18 @@ pub struct DownloadRequest {
     pub localized_metadata: bool,
     #[serde(default)]
     pub existing_file_policy: ExistingFilePolicy,
+    #[serde(default = "default_output_template")]
+    pub output_template: String,
+    #[serde(default)]
+    pub split_chapters: bool,
+    #[serde(default)]
+    pub trim_start: String,
+    #[serde(default)]
+    pub trim_end: String,
+    #[serde(default)]
+    pub rate_limit_kib: u32,
+    #[serde(default)]
+    pub scheduled_at: Option<i64>,
 }
 
 impl DownloadRequest {
@@ -839,11 +1019,16 @@ impl DownloadRequest {
     fn build_args_inner(&self, info_json: Option<&Path>) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
 
+        let output_template = if self.split_chapters {
+            CHAPTER_OUTPUT_TEMPLATE.to_string()
+        } else {
+            normalize_output_template(&self.output_template)
+        };
         args.extend([
             "-P".to_string(),
             self.destination.to_string_lossy().to_string(),
             "-o".to_string(),
-            "%(title)s [%(id)s].%(ext)s".to_string(),
+            output_template,
             "--newline".to_string(),
         ]);
         match self.existing_file_policy {
@@ -853,6 +1038,22 @@ impl DownloadRequest {
             ExistingFilePolicy::Overwrite => {
                 args.push("--force-overwrites".to_string());
             }
+        }
+        if let Ok(Some(section)) = build_download_section(&self.trim_start, &self.trim_end) {
+            args.extend([
+                "--download-sections".to_string(),
+                section,
+                "--force-keyframes-at-cuts".to_string(),
+            ]);
+        }
+        if self.split_chapters {
+            args.push("--split-chapters".to_string());
+        }
+        if self.rate_limit_kib > 0 {
+            args.extend([
+                "--limit-rate".to_string(),
+                format!("{}K", self.rate_limit_kib),
+            ]);
         }
         if yt_dlp_supports_option("--progress-delta") {
             args.extend(["--progress-delta".to_string(), "0.5".to_string()]);
@@ -1726,6 +1927,12 @@ mod tests {
             has_node: true,
             localized_metadata: true,
             existing_file_policy: ExistingFilePolicy::Skip,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            split_chapters: false,
+            trim_start: String::new(),
+            trim_end: String::new(),
+            rate_limit_kib: 0,
+            scheduled_at: None,
         };
         let args = req.build_args();
         assert!(args.contains(&"--cookies".to_string()));
@@ -1779,6 +1986,12 @@ mod tests {
             has_node: false,
             localized_metadata: false,
             existing_file_policy: ExistingFilePolicy::Skip,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            split_chapters: false,
+            trim_start: String::new(),
+            trim_end: String::new(),
+            rate_limit_kib: 0,
+            scheduled_at: None,
         };
         let args = req.build_args();
         assert!(args.contains(&"--ignore-errors".to_string()));
@@ -1813,6 +2026,12 @@ mod tests {
             has_node: false,
             localized_metadata: false,
             existing_file_policy: ExistingFilePolicy::Skip,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            split_chapters: false,
+            trim_start: String::new(),
+            trim_end: String::new(),
+            rate_limit_kib: 0,
+            scheduled_at: None,
         };
         let args = req.build_args();
         assert!(!args.contains(&"--write-subs".to_string()));
@@ -1843,6 +2062,12 @@ mod tests {
             has_node: false,
             localized_metadata: true,
             existing_file_policy: ExistingFilePolicy::Skip,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            split_chapters: false,
+            trim_start: String::new(),
+            trim_end: String::new(),
+            rate_limit_kib: 0,
+            scheduled_at: None,
         }
     }
 
@@ -2083,5 +2308,119 @@ mod tests {
         assert!(help_supports_option(help, "--progress-delta"));
         assert!(!help_supports_option(help, "--invented-option"));
         assert!(help_supports_option("--output=FILE", "--output"));
+    }
+
+    #[test]
+    fn maps_new_high_resolution_and_mkv_presets() {
+        for index in 10..=12 {
+            let preset = Preset::from_index(index);
+            assert_eq!(Preset::from_index(index) as usize, index as usize);
+            assert_eq!(preset.label(), Preset::LABELS[index as usize]);
+            assert!(!preset.is_audio());
+        }
+        assert_eq!(Preset::from_index(10), Preset::Video1440);
+        assert_eq!(Preset::from_index(11), Preset::Video2160);
+        assert_eq!(Preset::from_index(12), Preset::BestMkv);
+        assert!(Preset::Video1440
+            .args()
+            .iter()
+            .any(|arg| arg.contains("height<=1440")));
+        assert!(Preset::Video2160
+            .args()
+            .iter()
+            .any(|arg| arg.contains("height<=2160")));
+        let mkv = Preset::BestMkv.args();
+        assert!(mkv.contains(&"--merge-output-format".to_string()));
+        assert!(mkv.contains(&"mkv".to_string()));
+        assert_eq!(Preset::BestMkv.expected_extensions(), &["mkv"]);
+    }
+
+    #[test]
+    fn applies_custom_output_template() {
+        let mut req = test_request();
+        req.output_template = "  %(uploader)s - %(title)s.%(ext)s  ".to_string();
+        let args = req.build_args();
+        let position = args.iter().position(|arg| arg == "-o").unwrap();
+        assert_eq!(args[position + 1], "%(uploader)s - %(title)s.%(ext)s");
+        req.output_template = "   ".to_string();
+        let args = req.build_args();
+        let position = args.iter().position(|arg| arg == "-o").unwrap();
+        assert_eq!(args[position + 1], DEFAULT_OUTPUT_TEMPLATE);
+    }
+
+    #[test]
+    fn builds_download_sections_for_trims() {
+        assert_eq!(build_download_section("", "").unwrap(), None);
+        assert_eq!(
+            build_download_section("00:10", "00:20").unwrap(),
+            Some("*00:10-00:20".to_string())
+        );
+        assert_eq!(
+            build_download_section("90", "").unwrap(),
+            Some("*90-inf".to_string())
+        );
+        assert_eq!(
+            build_download_section("", "1:00").unwrap(),
+            Some("*0-1:00".to_string())
+        );
+        assert!(build_download_section("00:20", "00:10").is_err());
+        assert!(build_download_section("abc", "").is_err());
+        assert_eq!(parse_timestamp_seconds("1:02:03.5"), Some(3723.5));
+        assert_eq!(parse_timestamp_seconds("2:99"), None);
+
+        let mut req = test_request();
+        req.trim_start = "00:10".to_string();
+        req.trim_end = "00:20".to_string();
+        let args = req.build_args();
+        let position = args
+            .iter()
+            .position(|arg| arg == "--download-sections")
+            .unwrap();
+        assert_eq!(args[position + 1], "*00:10-00:20");
+        assert!(args.contains(&"--force-keyframes-at-cuts".to_string()));
+    }
+
+    #[test]
+    fn builds_split_chapter_args_and_template() {
+        let mut req = test_request();
+        req.split_chapters = true;
+        req.output_template = "custom.%(ext)s".to_string();
+        let args = req.build_args();
+        assert!(args.contains(&"--split-chapters".to_string()));
+        let position = args.iter().position(|arg| arg == "-o").unwrap();
+        assert_eq!(args[position + 1], CHAPTER_OUTPUT_TEMPLATE);
+    }
+
+    #[test]
+    fn adds_rate_limit_argument() {
+        let mut req = test_request();
+        req.rate_limit_kib = 512;
+        let args = req.build_args();
+        let position = args.iter().position(|arg| arg == "--limit-rate").unwrap();
+        assert_eq!(args[position + 1], "512K");
+        req.rate_limit_kib = 0;
+        assert!(!req.build_args().contains(&"--limit-rate".to_string()));
+    }
+
+    #[test]
+    fn extracts_and_merges_urls_from_pasted_text() {
+        let extracted = extract_urls_from_text(
+            "Mira esto: https://youtu.be/abc, y (https://example.com/a?b=1&c=2).\nhttps://youtu.be/abc",
+        );
+        assert_eq!(
+            extracted,
+            vec![
+                "https://youtu.be/abc".to_string(),
+                "https://example.com/a?b=1&c=2".to_string()
+            ]
+        );
+        let merged = merge_url_text(
+            "https://uno.example/v\n",
+            "texto sin enlaces\nhttps://dos.example/v\nhttps://uno.example/v",
+        );
+        assert_eq!(
+            merged,
+            "https://uno.example/v\nhttps://dos.example/v"
+        );
     }
 }
